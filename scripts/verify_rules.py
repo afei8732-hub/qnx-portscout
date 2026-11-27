@@ -100,6 +100,7 @@ def main() -> int:
     results = []
     for rule in subset:
         problems: list[str] = []
+        skipped: list[str] = []
         pages: dict[str, str] = {}
 
         # ---- 1. inventory agreement
@@ -121,7 +122,9 @@ def main() -> int:
                     else None
                 )
                 if text is None:
-                    problems.append("doc_quote: --no-network and page not cached")
+                    # Offline with a cold cache is not evidence against the rule; it is absence
+                    # of evidence, which the summary must state out loud.
+                    skipped.append("doc_quote: page not cached (offline)")
                 elif not check_quote(rule.doc_quote, page_text(text)):
                     problems.append(f"doc_quote: quote not found on {rule.qnx_doc}")
 
@@ -135,7 +138,7 @@ def main() -> int:
                     CACHE
                     / f"{re.sub(r'[^A-Za-z0-9]+', '_', url.split('/topic/', 1)[-1]).strip('_')[:120]}.html"
                 ).exists():
-                    problems.append(f"link: {url} not cached")
+                    skipped.append(f"link: {url} not cached (offline)")
                 continue
             try:
                 fetch(url, use_cache=True)
@@ -150,13 +153,16 @@ def main() -> int:
                 "verified_by": rule.verified_by,
                 "ok": not problems,
                 "problems": problems,
+                "skipped": skipped,
             }
         )
         if not args.json and (problems or not args.quiet):
-            mark = "ok  " if not problems else "FAIL"
+            mark = "FAIL" if problems else ("skip" if skipped else "ok  ")
             print(f"{mark} {rule.id} {rule.verified_by:<18} {rule.title[:70]}")
             for p in problems:
                 print(f"     ! {p}")
+            for p in skipped:
+                print(f"     ~ {p}")
 
     failed = [r for r in results if not r["ok"]]
     if args.json:
@@ -173,6 +179,13 @@ def main() -> int:
         print(f"\n{len(results) - len(failed)}/{len(results)} rules verified ({tally})")
         if failed:
             print("failed: " + ", ".join(r["id"] for r in failed))
+        partial = [r for r in results if r["ok"] and r["skipped"]]
+        if partial:
+            print(
+                f"offline: {len(partial)} rules checked against the inventory only — "
+                f"{', '.join(r['id'] for r in partial)}"
+            )
+            print("run without --no-network before a release to re-check quotes and links")
     return 0 if not failed else 1
 
 

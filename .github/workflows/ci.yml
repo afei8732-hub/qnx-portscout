@@ -1,0 +1,87 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install ruff pytest
+
+      - name: Lint
+        run: |
+          ruff check src scripts tests
+          ruff format --check src scripts tests
+
+      - name: Test
+        run: python -m pytest -q
+
+      # The rule database is the product: if a rule loses its evidence, fail the build.
+      # This is offline on purpose (it uses the committed inventory); `make verify`
+      # re-fetches qnx.com for the maintainers.
+      - name: Evidence audit
+        run: |
+          portscout rules --audit
+          python scripts/verify_rules.py --no-network
+
+      - name: Demo scan (SARIF)
+        run: |
+          portscout scan examples/linux-agent --format sarif -o portscout.sarif
+          portscout scan examples/linux-agent --fail-on critical -o /dev/null || true
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: portscout.sarif
+          category: portscout
+
+      - name: Wheel
+        run: |
+          python -m pip wheel . -w dist --no-deps
+          python -c "import zipfile,glob;z=zipfile.ZipFile(glob.glob('dist/*.whl')[0]);names=z.namelist();assert any('rules.yaml' in n for n in names);assert any('probe/probe.c' in n for n in names);print('wheel ok:',len(names),'entries')"
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e . PyYAML
+      # Catch dead documentation links in our own docs (not the QNX ones - those rot on purpose
+      # and are checked by scripts/verify_rules.py).
+      - name: Check repository markdown links
+        run: |
+          python - <<'PY'
+          import re, sys
+          from pathlib import Path
+          root = Path(".").resolve()
+          bad = []
+          for md in root.glob("*.md"):
+              for target in re.findall(r"\]\(([^)#][^)]*)\)", md.read_text()):
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if not (md.parent / target.split("#")[0]).exists():
+                      bad.append(f"{md.name}: {target}")
+          print("\n".join(bad) if bad else "all relative links resolve")
+          sys.exit(1 if bad else 0)
+          PY

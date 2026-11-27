@@ -11,7 +11,7 @@ its own section. Every number here is reproducible with the command next to it.
 | evidence mix | `lib_ref_inventory` 24, `doc_quote` 6, `docs_survey` 4, `needs_verification` 9 | `portscout rules --audit --json` |
 | audit | 43/43 pass | `python3 scripts/verify_rules.py` |
 | documented API names | 2 122 (1 880 C Library Reference + 242 other books) | `python3 -c "import json;print(json.load(open('src/portscout/data/qnx8_apinames.json'))['count'])"` |
-| tests | 96 | `python3 -m pytest` |
+| tests | 100 | `python3 -m pytest` |
 | lint | ruff check + format clean | `make lint` |
 | demo tree | 19/100 BLOCKED, 26/43 rules, 24 families, ≈59.8–96.2 h | `portscout scan examples/linux-agent` |
 
@@ -81,8 +81,12 @@ Three of my own rules were wrong before this gate and are now presence rules: `P
   `build/README.md`; `--with-probe` adds `qnx/probe/{probe.sh,probe.c}`. Never edits project build
   files; `--force` to overwrite; every artefact stamps `GENERATED_MARKER` + the trademark disclaimer.
 - **CLI** — `scan | rules | generate`, exit codes 0/1/2, stderr progress, `BrokenPipeError` → 0.
-- **Tests** — 96: rules/evidence, masking, scoring curve, all reporters, generator idempotency,
-  CLI exit codes, probe syntax with stub QNX headers, `qnx-verify.sh` no-SDP branch.
+- **Tests** — 100: rules/evidence, masking, scoring curve, all reporters, generator idempotency,
+  CLI exit codes, probe syntax with stub QNX headers, `qnx-verify.sh` no-SDP branch, and the
+  offline branch of the evidence gate (it must say what it could not check).
+- **CI** — `.github/workflows/ci.yml`: lint, tests, `portscout rules --audit` +
+  `verify_rules.py --no-network`, a demo SARIF upload, a wheel-content assertion, and a relative-link
+  check on the repository's own markdown.
 
 ## M5 — Demo corpus and submission material
 

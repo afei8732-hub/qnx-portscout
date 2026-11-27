@@ -81,7 +81,7 @@ matches yield `unverified` rather than a fake green.
 scanner, so generate -> scan is idempotent. Nothing of yours is touched: --force is required, and
 the generator never edits a build file it did not write.
 
-6. Test. 96 tests: rules/evidence, masking (comments blanked, strings kept for path rules),
+6. Test. 100 tests: rules/evidence, masking (comments blanked, strings kept for path rules),
 scoring curve and verdicts, all four reporters, generator idempotency, CLI exit codes, and a
 syntax check of the generated probe with stub QNX headers. `sh -n` on generated scripts caught a
 broken line continuation that no unit test would have.

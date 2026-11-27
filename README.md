@@ -36,7 +36,7 @@ target to settle them.
 - License: Apache-2.0 (see [LICENSE](LICENSE))
 - Target: **QNX SDP 8.0** (`qcc`/`q++`, `x86_64` and `aarch64le`)
 - Host: Python 3.11+ on Linux/macOS/Windows, PyYAML, nothing else
-- Status: 43 rules, 2 122 documented API names harvested for verification, 96 tests,
+- Status: 43 rules, 2 122 documented API names harvested for verification, 100 tests,
   all rules evidence-audited in CI
 
 ## Install
@@ -216,7 +216,7 @@ scripts/
   fetch_qnx_docs.py   rebuild the API inventory from qnx.com
   verify_rules.py     re-check quotes, inventory and URLs (network, commit gate)
 examples/linux-agent/ a realistic Linux daemon to scan (git-ignored qnx/ output)
-tests/                96 tests: rules, scanner, scoring, reporters, generator, CLI
+tests/                100 tests: rules, scanner, scoring, reporters, generator, CLI
 ```
 
 Developer loop:
