@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portscout"
+version = "1.0.0"
+description = "QNX 8.0 port-readiness analyzer and QNX build-file generator for Linux C/C++ projects"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "lou", email = "feidan8732@gmail.com" }]
+keywords = ["qnx", "porting", "qcc", "cross-compile", "static-analysis", "embedded"]
+dependencies = ["PyYAML>=6.0"]
+
+[project.scripts]
+portscout = "portscout.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/afei8732-hub/qnx-portscout"
+Documentation = "https://github.com/afei8732-hub/qnx-portscout/blob/main/TUTORIAL.md"
+Issues = "https://github.com/afei8732-hub/qnx-portscout/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+portscout = ["data/*.yaml", "data/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501", "B008"]
