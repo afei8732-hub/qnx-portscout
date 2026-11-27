@@ -1,26 +1,249 @@
 # PortScout — QNX 8.0 port-readiness analyzer and QNX build-file generator
 
-PortScout answers one question for every Linux C/C++ library you want to move to **QNX 8.0**:
-*"how far is this source tree from building with `qcc`, and what exactly do I change?"*
+PortScout answers one question for every Linux-oriented C/C++ tree you want to move to
+**QNX SDP 8.0**:
 
-It scans the tree against a curated, doc-cited rule database of QNX 8.0 differences, proposes
-QNX-native replacements (`ionotify`, pulses, `TimerCreate`, `ThreadCtl`, …), scores the work, and
-generates `qnx/build/` scaffolding that builds with the SDP 8.0 toolchain.
+> *How far is this source tree from building with `qcc`, what exactly do I change, and how long will
+> the mechanical part take?*
 
-> Status: early public build. Milestone tracking lives in [PROGRESS.md](PROGRESS.md); the
-> document-evidence notes behind the rules are in [RULES_NOTES.md](RULES_NOTES.md).
+It scans the tree against a curated rule database of QNX 8.0 differences, proposes QNX-native
+replacements (`ionotify` + pulses instead of epoll, `TimerCreate`/`timer_create` instead of
+timerfd, `ThreadCtl(_NTO_TCTL_RUNMASK)` instead of `cpu_set_t`, `mmap_device_io()` instead of
+`outb`), scores the result, and generates a `qnx/build/` scaffold that cross-compiles with the
+SDP toolchain.
+
+New here? Start with [TUTORIAL.md](TUTORIAL.md).
+
+```console
+$ portscout scan examples/linux-agent
+readiness  19/100   verdict BLOCKED   penalty 166   effort ≈59.8–96.2 h
+    readiness 19.0/100; 8 critical + 19 high findings; 24 distinct porting families;
+    ≈59.8–96.2 h of mechanical edits; 3 finding(s) need a run on the target.
+
+SUMMARY BY FAMILY (one row = one porting decision)
+  weight  severity  findings        effort  family / rules
+      25  critical         9    5.2–6.8  h  epoll  (PS001, PS002)
+      12  high             4    3.8–5.2  h  affinity  (PS009)
+      12  high             3    3.8–5.2  h  eventfd  (PS003, PS004)
+      ...
+```
+
+Every row is backed by a QNX 8.0 documentation URL and, where the claim is about the build system,
+a verbatim quote from that page. Rules the documentation does not settle are reported at **weight
+0** — "documented silence, not documented absence" — and come with a probe you can run on the
+target to settle them.
 
 - License: Apache-2.0 (see [LICENSE](LICENSE))
-- QNX version targeted: **QNX SDP 8.0** (toolchain `qcc`/`q++`, targets `x86_64` and `aarch64le`)
-- Host requirements: Python 3.11+ on Linux/macOS/Windows
+- Target: **QNX SDP 8.0** (`qcc`/`q++`, `x86_64` and `aarch64le`)
+- Host: Python 3.11+ on Linux/macOS/Windows, PyYAML, nothing else
+- Status: 43 rules, 2 122 documented API names harvested for verification, 96 tests,
+  all rules evidence-audited in CI
 
-Build and test:
+## Install
 
 ```bash
 python3 -m pip install -e .
-python3 -m pytest -q
 portscout --version
 ```
 
-QNX, QNX OS, QNX SDP are trademarks of BlackBerry Limited. This project is not affiliated with or
-endorsed by BlackBerry/QNX.
+## The three commands
+
+### `portscout scan` — what stands between this tree and `qcc`
+
+```bash
+portscout scan PATH                     # text report (default)
+portscout scan PATH --format json -o report.json
+portscout scan PATH --format sarif -o portscout.sarif     # GitHub code scanning
+portscout scan PATH --format html  -o report.html         # self-contained, light + dark
+portscout scan PATH --min-severity high --fail-on high    # CI gate: exit 1 on high+
+portscout scan PATH --no-verification                     # only what the docs settle
+```
+
+Exit codes: `0` clean, `1` a finding reached `--fail-on`, `2` usage/IO error. Progress and the
+one-line summary go to stderr, so `portscout scan . > report.txt` stays clean.
+
+### `portscout rules` — inspect and audit the rule database
+
+```bash
+portscout rules                      # grouped by category, ~ marks needs_verification
+portscout rules --json               # machine-readable, one object per rule
+portscout rules --audit              # evidence gate: inventory + quotes + doc URLs
+portscout rules --category event-notification --severity critical
+```
+
+`--audit` re-checks every rule offline against the harvested inventory: an `absent` name must not
+appear in the QNX 8.0 docs, a `present` name must, a `doc_quote` rule must carry a quote, and a
+`needs_verification` rule must not claim anything else. It exits 1 if a single rule fails, which is
+what makes the database safe to extend.
+
+### `portscout generate` — `qnx/build/` scaffolding
+
+```bash
+portscout generate PATH                    # writes PATH/qnx/build/
+portscout generate PATH --out qnx-port     # somewhere else
+portscout generate PATH --with-probe       # also qnx/probe/ (compile + runtime probes)
+```
+
+Writes five files, derived from the scan (never from a template that ignores your tree):
+
+| file | what it does |
+| --- | --- |
+| `qnx/build/common.mk` | `qcc -Vgcc_nto$(QNX_ARCH)` / `q++`, `-D_QNX_SOURCE`, the link line your findings need (`-lsocket`, `-lfsnotify`), and **not** the Linux `-lrt -ldl -lpthread`; `make -f qnx/build/common.mk qnx-info` prints the effective toolchain |
+| `qnx/build/qnx-toolchain.cmake` | CMake toolchain file (`CMAKE_SYSTEM_NAME QNX`, qcc, target root) |
+| `qnx/build/configure-qnx.sh` | autotools harness: picks the right triplet, pre-answers `ac_cv_func_*` / `ac_cv_header_*` so `configure` stops compiling probes for APIs QNX does not have, then runs `./configure --host=$TRIPLET` |
+| `qnx/build/porting-notes.md` | every family, its doc link, the call sites, and the replacement snippet |
+| `qnx/build/README.md` | how to build, in order, including what to run on the target |
+
+The generator **never touches your build files** and never overwrites a file it did not write:
+each artefact carries `generated by PortScout <version> — regenerate with portscout generate`, and
+an existing file is skipped unless you pass `--force`. Files PortScout generated are also skipped
+by its own scanner, so `generate` followed by `scan` does not report its own advice.
+
+### `qnx/probe/` — settle what the docs do not
+
+Two probes, both generated only with `--with-probe` and both intended for the target (not the host):
+
+- `probe.sh` — compile/link checks per rule ("does this header/symbol/flag exist?"), printable
+  and `--json`, exits 1 on the first hard failure.
+- `probe.c` — runtime checks ("does `CLOCK_BOOTTIME` tick across suspend? is `MSG_NOSIGNAL`
+  honoured? does `PR_SET_NAME` show up in `ps`?"), `PASS`/`FAIL`/`SKIP` lines, `--json`.
+
+Run them before acting on any `needs_verification` finding, and paste the output into the port's
+issue. `probe.c` is host-syntax-checked in the test suite with stub QNX headers, so a typo in the
+probe is a test failure rather than a surprise on the target.
+
+## How a rule is verified
+
+A rule is not prose; it is a claim with a checkable source. Four evidence kinds, counted in the
+database:
+
+| `verified_by` | meaning | rules |
+| --- | --- | --- |
+| `lib_ref_inventory` | the name is (or is not) in the harvested QNX 8.0 API inventory — machine-checked | 24 |
+| `doc_quote` | the claim is a build-system fact, backed by a verbatim quote from a QNX 8.0 page | 6 |
+| `docs_survey` | header/flag family judged by reading the relevant QNX 8.0 pages (not in the name index) | 4 |
+| `needs_verification` | the documentation is silent; reported at weight 0 with a probe | 9 |
+
+The inventory (`src/portscout/data/qnx8_apinames.json`) is rebuilt by
+`scripts/fetch_qnx_docs.py`: 1 880 names from the 26 letter pages of the C Library Reference plus
+242 names that live in other QNX 8.0 books (io-sock's Socket API chapter, the Neutrino programmer's
+guide, PCI server, …). `scripts/verify_rules.py` additionally re-fetches the cited pages, checks
+that each `doc_quote` still appears on its page (whitespace- and markup-insensitive), and that every
+documented URL answers 200 — so a moved page or an edited quote fails the gate instead of silently
+rotting.
+
+That harvesting is also how PortScout avoids confident nonsense. Three claims were *wrong* before
+the gate existed and are now presence rules instead:
+
+- `inotify` works on QNX 8.0 through `-lfsnotify` and `fsevmgr` (PS007).
+- `accept4()` is documented in the io-sock guide, so a project that uses it needs `-lsocket`, not a
+  rewrite (PS034).
+- `stat64()`/`open64()` are fine — QNX 8.0 is 64-bit only (PS032).
+
+## Scoring
+
+Families, not call sites, are scored: `#include <sys/epoll.h>` + `epoll_create()` + `epoll_wait()`
+is **one** decision ("replace the event loop"). Each family contributes the weight of its worst
+finding exactly once.
+
+```
+readiness = 100 / (1 + penalty / 40)          penalty = Σ family weights
+```
+
+| penalty | readiness | typical tree |
+| --- | --- | --- |
+| 0 | 100 | nothing matched → `ready` |
+| 25 | 62 | one critical family (epoll) |
+| 49 | 45 | epoll + affinity + sendfile |
+| ≈166 | 19 | the demo daemon (24 families) |
+
+Weights: critical 25, high 12, medium 6, low 3, info 0. The curve is monotone and never reaches 0,
+so two bad trees stay comparable, and one blocking issue cannot fake a green build. Effort is a
+range in hours (1 point ≈ 1.5 h, ±0.5 point) and covers *mechanical* edits only.
+
+Verdicts follow the weighted families, so documentation-silent matches can neither block a port nor
+make it look clean:
+
+| verdict | when |
+| --- | --- |
+| `ready` | nothing matched |
+| `minor` | only low/medium families |
+| `moderate` | at least one high family |
+| `blocked` | at least one critical family |
+| `unverified` | only `needs_verification` matches — run the probe before believing it is clean |
+
+## Reports
+
+- **text** — aligned, pipe-friendly, no ANSI escapes; one line per site with 2 lines of context.
+- **json** — `schema: portscout/scan/1`: meta (files, bytes, duration, skipped files, platform),
+  score (readiness, penalty, families, hours), every finding with its doc URL and replacement.
+- **SARIF 2.1.0** — `helpUri` points at the QNX page, `help.text` carries the replacement snippet,
+  `security-severity` for GitHub, and `needs_verification` findings are marked `suppressed`
+  (`external`) so they do not fail a code-scanning gate they cannot yet justify.
+- **html** — a single self-contained file: no external CSS, JS or fonts, light and dark via
+  `prefers-color-scheme`, print stylesheet, findings in `<details>` blocks, and the machine-readable
+  payload embedded as `<script type="application/json" id="portscout-data">`.
+
+## What PortScout does not do
+
+- It does not build your code. Compile errors on the target are still the target's to reveal — that
+  is what `qnx/probe` and `portscout generate` are for.
+- It does not read the Linux source for you. It matches tokens in masked C/C++ (comments blanked;
+  string literals blanked for symbol rules but kept for path rules), so a log line mentioning
+  `epoll_ctl` is not a finding.
+- It says nothing about runtime semantics: priority inversion, resource-manager design, memory
+  locking, message-passing cost. Those need a human who knows the SDP.
+- Absence of a finding is not portability. The database covers 43 differences; QNX 8.0 has more.
+- `third_party/`, `subprojects/`, `node_modules/`, `build/` and friends are skipped on purpose, as
+  are binaries and files over 4 MiB — every skip is listed in the report so a clean scan cannot be
+  quietly hollow.
+
+## Repository layout
+
+```
+src/portscout/
+  rules.py            rule model, evidence audit, inventory loading
+  data/rules.yaml     the 43 rules (PS001–PS043)
+  data/qnx8_apinames.json   harvested QNX 8.0 API inventory
+  scanner.py          masking, file walking, finding extraction
+  scoring.py          family scoring, readiness, verdicts
+  report.py           text / json / sarif renderers
+  htmlreport.py       self-contained HTML report
+  generator.py        qnx/build/ scaffolding + probe copying
+  probe/probe.c|.sh   on-target checks (copied by --with-probe)
+  cli.py              scan | rules | generate
+scripts/
+  fetch_qnx_docs.py   rebuild the API inventory from qnx.com
+  verify_rules.py     re-check quotes, inventory and URLs (network, commit gate)
+examples/linux-agent/ a realistic Linux daemon to scan (git-ignored qnx/ output)
+tests/                96 tests: rules, scanner, scoring, reporters, generator, CLI
+```
+
+Developer loop:
+
+```bash
+make test        # pytest
+make lint        # ruff check + ruff format --check
+make verify      # re-check every rule against qnx.com (needs network)
+make demo        # scan + generate the example, write docs/demo/report.{html,json,sarif}
+make build       # lint + test + wheel
+```
+
+## Documentation
+
+- [TUTORIAL.md](TUTORIAL.md) — 45-minute walkthrough: scan a Linux daemon, replace its event loop,
+  generate the build files, probe the target
+- [RULES_NOTES.md](RULES_NOTES.md) — the evidence behind every rule, and the traps found while
+  verifying them
+- [PROGRESS.md](PROGRESS.md) — milestones and current numbers
+- [HUMAN_STEPS.md](HUMAN_STEPS.md) — what still needs a human with an SDP 8.0 install
+- [BLOCKERS.md](BLOCKERS.md) — known limits and open questions
+
+## License and trademarks
+
+Apache-2.0 — see [LICENSE](LICENSE).
+
+QNX, QNX OS and QNX SDP are trademarks of BlackBerry Limited. PortScout is an independent
+open-source tool and is **not affiliated with, endorsed by, or supported by** BlackBerry/QNX. The
+documentation links point at publicly available QNX 8.0 pages; nothing from the SDP is
+redistributed here.

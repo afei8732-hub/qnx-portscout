@@ -63,12 +63,16 @@ run, inside the project directory:
 
 ```bash
 cd /root/hackathons/qnx
-bash scripts/qnx-verify.sh            # compile probe + lib for x86_64 with qcc
-bash scripts/qnx-verify.sh --qemu     # + mkqnximage --type=qemu and boot it
+. /root/qnx800/qnxsdp-env.sh                  # or: export QNX_SDP=/root/qnx800
+bash scripts/qnx-verify.sh                    # scan + generate + cross-build both probes (x86_64)
+TARGET=aarch64le bash scripts/qnx-verify.sh   # same for the Pi 5 target
+TARGET_HOST=qnx-target bash scripts/qnx-verify.sh --run   # scp the runtime probe and run it
 ```
 
-and will paste the captured output into `examples/qnx-verify.log`. If a step fails, the log lands in
-`BLOCKERS.md` verbatim.
+Artefacts land in `out/qnx-verify/`: `scan.json`, `probe.json` (one JSON object per rule),
+`runtime.json` (with `--run`). Exit codes: `0` built (and ran), `3` no `qcc`, `4` a build step
+failed, `5` the runtime probe ran and found differences worth reading. Paste a failing step's output
+into `BLOCKERS.md` verbatim; paste the PASS/FAIL lines into the port's notes.
 
 ## 5. Record the video (< 3 minutes, public YouTube)
 

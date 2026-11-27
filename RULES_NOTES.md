@@ -1,214 +1,191 @@
 # RULES_NOTES — grounding PortScout's rule database in the QNX SDP 8.0 documentation
 
-Status: **M1 deliverable**. Every rule shipped by PortScout must point at a QNX 8.0 document
-(URL + short quote) or be explicitly flagged `needs_verification`. This file records how that
-evidence was collected, what it says, and which traps it forced us to design around.
+Every rule PortScout ships points at a QNX 8.0 document (URL + quote) or is explicitly flagged
+`needs_verification` and reported at weight 0. This file records how the evidence was collected,
+what it says, and which traps it forced us to design around.
 
-Collected: 2026-11-28, against the live documentation site
-`https://www.qnx.com/developers/docs/8.0/` (doc build id `2023100510`, pages carry
-"QNX SDP 8.0" in the title).
+Collected against the live documentation site `https://www.qnx.com/developers/docs/8.0/`
+(doc build id `2023100510`; pages carry "QNX SDP 8.0" in the title). Last full re-verification:
+`2026-11-27`, documented in `src/portscout/data/qnx8_apinames.json` (`fetched` field).
+
+Reproduce the whole thing with:
+
+```bash
+python3 scripts/fetch_qnx_docs.py     # rebuild the API inventory (1 880 + 242 names)
+python3 scripts/verify_rules.py       # re-check every rule: inventory, quotes, URLs
+portscout rules --audit               # same checks, offline, as a CI gate
+```
 
 ---
 
-## 1. Primary sources actually fetched (HTTP 200)
+## 1. How a claim becomes a rule
 
-All of these were retrieved with `curl` during this milestone; the exact commands are in
-section 6 so a reviewer can repeat them.
+| `verified_by` | What it means | Rules |
+| --- | --- | --- |
+| `lib_ref_inventory` | The name is (or is not) in the harvested QNX 8.0 API inventory. Machine-checked on every run: an `absent` name must not be in the inventory, a `present` name must be. | 24 |
+| `doc_quote` | The claim is a build-system fact that no symbol index can settle, backed by a verbatim quote from the cited page. `verify_rules.py` re-fetches the page and looks for the quote (whitespace-, entity- and markup-insensitive). | 6 |
+| `docs_survey` | A header or flag family judged by reading the relevant QNX 8.0 pages — the thing being claimed is a header name or an `#ifdef`, not an API symbol, so a name index cannot carry the evidence. `details` must explain the survey. | 4 |
+| `needs_verification` | The documentation is silent. Reported at **weight 0**, with a probe (`qnx/probe/`) that settles it on the target. | 9 |
 
-| # | Document | URL (QNX 8.0) | What PortScout uses it for |
-|---|----------|---------------|----------------------------|
-| 1 | C Library Reference, letter index A–Z | `.../com.qnx.doc.neutrino.lib_ref/topic/lib-a.html` … `lib-z.html` | The **authoritative inventory** of what QNX 8.0 libc exposes (1 491 entries). Used to prove both presence *and* absence of a symbol. |
-| 2 | `ionotify()` | `.../neutrino.lib_ref/topic/i/ionotify.html` | The documented QNX analogue of `epoll()`; also the notification mechanism behind `select()`/`poll()`. |
-| 3 | `inotify_init()`, `inotify_add_watch()` | `.../neutrino.lib_ref/topic/i/inotify_init.html`, `.../i/inotify_add_watch.html` | QNX 8.0 **does** ship inotify, but in `libfsnotify` and only with the `fsevmgr` service running. |
-| 4 | `ChannelCreate()`, `MsgReceive()`, `resmgr_attach()`, `sigevent` | `.../lib_ref/topic/c/channelcreate.html`, `.../m/msgreceive.html`, `.../r/resmgr_attach.html`, `.../s/sigevent.html` | Replacement snippets for event-loop/style rules (message passing, pulses). |
-| 5 | `TimerCreate()`, `TimerSettime()` | `.../lib_ref/topic/t/timercreate.html` | Replacement for `timerfd_*` and `*_nanosleep` patterns. |
-| 6 | `ThreadCtl()` | `.../lib_ref/topic/t/threadctl.html` | Replacement for `sched_setaffinity()`, `prctl()`, `iopl()`. |
-| 7 | `sigwaitinfo()`, `poll()`, `SchedCtl()`, `gettid()`, `pipe2()`, `malloc_usable_size()` | `.../lib_ref/topic/…` | Used to *retire* false-positive rules (these exist on QNX 8.0). |
-| 8 | Programmer's Guide: "Linking your modules" | `.../neutrino.prog/topic/devel_LINKINGYOUR.html` | `-lsocket` is legitimate on QNX; single-pass linker; dynamic by default. |
-| 9 | Programmer's Guide: "Compiling and Debugging → OS-specific code" | `.../neutrino.prog/topic/devel_Neutrino_specific.html` | `__QNX__` is the correct guard (value `801` for 8.0.1). |
-| 10 | Programmer's Guide: "Conforming to standards" | `.../neutrino.prog/topic/devel_ConformingToStandards.html` | Feature-test macros `_POSIX_C_SOURCE`, `_QNX_SOURCE` (defined by default). |
-| 11 | Programmer's Guide: "Making your code more portable" | `.../neutrino.prog/topic/devel_PortableCode.html` | The guide's own portability chapter (context for the tool). |
-| 12 | Utilities Reference: `qcc` / `q++` | `.../neutrino.utilities/topic/q/qcc.html` | Exact cross-compile invocations: `qcc -Vgcc_ntox86_64`, `qcc -Vgcc_ntoaarch64le`, `-V12.0,gcc_ntoaarch64le`. |
-| 13 | Utilities Reference: `mkqnximage` | `.../neutrino.utilities/topic/m/mkqnximage.html` | `mkqnximage --type=qemu --arch=x86_64 --build` is how the verification script produces a bootable QEMU image. |
-| 14 | Utilities Reference: `pidin` | `.../neutrino.utilities/topic/p/pidin.html` | `/proc`-style process introspection on QNX is done through `pidin`; Linux `/proc` file paths are not a contract. |
+"Documented silence, not documented absence" is the operative distinction: nine rules exist
+precisely because a missing page is not a proof of a missing feature. They never inflate the score
+and they can never make a tree look clean — a tree whose only matches are `needs_verification`
+gets the verdict `unverified`, not `ready`.
 
----
+## 2. The inventory: 2 122 documented names, and why it took two passes
 
-## 2. Building the API inventory (presence *and* absence evidence)
+The first harvest walked only the 26 letter pages of the **C Library Reference**
+(`lib-a.html` … `lib-z.html`) and produced 1 880 names, plus 145 links the index attributed to
+other books. That was not enough, and the failure is instructive.
 
-`lib-<letter>.html` is the per-letter table of contents of the C Library Reference. Every entry is
-rendered as a link carrying the API name:
-
-```html
-<div data-tocid="ionotify-…" class="topicref" …>
-  <div class="title"><a href="…/topic/i/ionotify.html" …>
-    <span class="keyword apiname">ionotify()</span></a>
-```
-
-`scripts/fetch_qnx_docs.py` harvests `(name, relative doc path)` for all 26 letter pages and writes
-`src/portscout/data/qnx8_apinames.json`:
+`accept4()` is documented — in the **io-sock** guide's Socket API chapter, not in the C Library
+Reference index. A checker built on the index alone would have told every socket server to rewrite
+`accept()` calls. So `fetch_qnx_docs.py` grew a second pass (`SECONDARY_INDEXES`): it fetches
+`com.qnx.doc.neutrino.io_sock/topic/socket_api.html`, scrapes the `name()` tokens out of the topic
+body, and merges them as `external` names tagged with their doc set (242 today). Both maps count as
+"documented":
 
 ```
-1491 API names   (lib-a … lib-z, doc build 2023100510)
+symbols  1 880   -> topic/<letter>/<page>.html   (C Library Reference)
+external   242   -> docset:<book>                (io-sock, Neutrino guide, PCI server, …)
+total    2 122
 ```
 
-This gives the rule engine two machine-checkable facts per symbol:
+Rule: **absence claims must consult both maps.** `verify_rules.py` fails any rule that claims
+`absent` for a name the inventory knows from either source.
 
-* **present** — the name is in the inventory → the rule must be a "different semantics" or
-  "extra link flag" rule, never a "missing API" rule;
-* **absent** — the name is not in the inventory (and no letter page links it) → a genuine
-  porting hazard, provable with a URL plus a negative search of the index.
-
-`scripts/verify_rules.py` re-runs that check for every rule in the database, so a rule can never
-silently drift into an unsupported claim.
-
----
+Book URLs are literal — `com.qnx.doc.neutrino.io_sock` with an underscore. `io-sock`, `io.sock`
+and `hpn_stack` all return 404; guessing a "nicer" URL silently loses the evidence.
 
 ## 3. Verified findings that shaped the rules
 
 ### 3.1 The event loop: `epoll` really is absent, and `ionotify` is the documented analogue
 
-* `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait` → **absent** from
-  lib-a…lib-z (letter E contains no `epoll*` entry at all).
-* `ionotify()` (libc) — exact quote:
+* `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait` → **absent** from both
+  maps (letter E contains no `epoll*` entry at all) → `PS001` (critical) and `PS002`
+  (`<sys/epoll.h>`, docs_survey).
+* `ionotify()` — exact quote:
 
   > "This function corresponds to the Linux `epoll()` function and BSD's `kqueue()`.
   > The QNX OS implementations of `ionotify()`, `select()`, and `poll()` are built on sending
   > and handling the same `IO_NOTIFY` message, so a server that supports one of them will
   > generally support all of them."
 
-  It also states the client must "register the event by calling `MsgRegisterEvent()` with the fd
-  passed to `ionotify()`" — that is the memo for the replacement snippet in rule `PS001`.
+  It also says the client must "register the event by calling `MsgRegisterEvent()` with the fd
+  passed to `ionotify()`" — that is the memo for the replacement snippet in `PS001`.
 
-### 3.2 The false-positive trap: `inotify` *does* exist on QNX 8.0
+### 3.2 False-positive trap #1: `inotify` *does* exist on QNX 8.0 (`PS007`)
 
-A naive port checker flags every `inotify_*` call. That is wrong for QNX 8.0:
+A naive checker flags every `inotify_*` call. That is wrong:
 
 > `inotify_init()`, `inotify_init1()` — "Library: **libfsnotify**. Use the `-l fsnotify` option to
 > `qcc` to link against this library." … "These functions open the file `/dev/fsnotify`, which
 > `fsevmgr` (the filesystem event manager) creates and owns. If your process doesn't have read
 > permission for this path or `fsevmgr` is not running …"
 
-So the correct rule is *severity: low, effort: 1* — "add `-l fsnotify` and make sure `fsevmgr` is
-in your image", not "rewrite your watchers". PortScout encodes this as `status: present` with a
-`link: fsnotify` + `service: fsevmgr` requirement (`PS010`).
+So the rule is *severity: low, effort: 1* — "add `-lfsnotify`, make sure `fsevmgr` is in your
+image" — not "rewrite your watchers". Encoded as `status: present` with a `link`/`service`
+requirement; `generate` adds `-lfsnotify` to `common.mk` only when the family is hit.
 
-### 3.3 Link flags: `-lsocket` is legal, `-lpthread/-lrt/-ldl` are the noisy ones
+### 3.3 False-positive trap #2: `accept4()` exists, in io-sock (`PS034`)
+
+Documented in the io-sock Socket API chapter (see §2), so a tree using `accept4()` needs
+`-lsocket`, not a rewrite. The generator maps the `accept4`, `socket-flags` and `socket-const`
+families to `-lsocket` for exactly this reason.
+
+### 3.4 False-positive trap #3: `stat64()` and friends are unnecessary, not absent (`PS032`)
+
+`stat64`, `fstat64`, `open64`, `lseek64` are all documented → `status: present`, `severity: info`,
+weight 0, "no change needed: QNX 8.0 is 64-bit only". Old large-file `#ifdef` blocks can be
+deleted, but nothing breaks.
+
+### 3.5 Link flags: `-lsocket` is legal, `-lrt/-ldl/-lpthread` are the noisy ones (`PS027`)
 
 > "To link your application against a library, use the `-l` option to `qcc`, omitting the `lib`
-> prefix and any extension from the library's name. For example, to link against `libsocket`,
-> specify `-l socket`." … "The QNX OS linker is a **single-pass** linker, so you must list all
-> libraries after all objects on the link line." (`devel_LINKINGYOUR.html`)
+> prefix and any extension from the library's name. For example, to link against `libsocket`, …"
 
-Consequences baked into the rule DB:
+On QNX 8.0 those entry points live in `libc` itself, so the Linux habit of adding
+`-lrt -ldl -lpthread` is noise rather than an error — which is why `PS027` is `medium`, reports the
+whole flag group once, and lets `generate` emit them as commented-out placeholders with the reason
+instead of deleting them. The rule also covers the `-lsocket` case from §3.3: dropping `-lsocket`
+is *not* noise, so it must stay when the socket families are hit.
 
-* `-lsocket` → **not** a rule (it is valid, and sometimes required).
-* `-lrt`, `-ldl`, `-lpthread` → rule `PS020` (`status: present` — the symbols live in `libc`,
-  which `qcc` links by default; the *flag* may simply not resolve), severity low, and the
-  generator strips them in the generated QNX build files.
-* Single-pass linking → rule `PS021` on suspicious `-lA -lB` ordering is marked
-  `needs_verification` (ordering is a linker property, not a source property; PortScout only
-  reports it when it can see the link line in a build file).
+### 3.6 `_QNX_SOURCE`, `__QNX__` and `-std=` (`PS031`, `PS030`)
 
-### 3.4 Portability macros
+A strict `-std=c11` (as opposed to the default `gnu11`) makes QNX headers hide their extensions;
+`PS031` fires on `-std=` without `_QNX_SOURCE` anywhere in the build files, quoting:
 
-> "`__QNX__` … its value is `801` for QNX SDP 8.0.1" (`devel_Neutrino_specific.html`)
+> "If you want to conform to a given language standard, you can use the `-std=` language option for
+> `qcc`. This option can cause certain portions of the header files to be omitted, which is likely to
+> cause problems because functions that are defined by POSIX or that are specific to QNX OS won't be
+> defined."
 
-> "`_QNX_SOURCE` — Include everything defined in the header files. This is defined by default if
-> you don't specify a language standard." (`devel_ConformingToStandards.html`)
+`__QNX__` encodes the release with the decimal point removed, so the guard for 8.0 is
+`#if defined(__QNX__) && __QNX__ >= 800`, not `__QNX800__`. `PS030` fires when a file has a
+`__linux__` branch and no `__QNX__` branch anywhere in it — a heuristic, so it is `medium`, not
+`high`.
 
-→ rules `PS030` (`#ifdef __linux__` with no `__QNX__` branch) and `PS031`
-(`-std=c11`/`-std=gnu++17` without `_QNX_SOURCE`, which silently hides QNX extensions such as
-`ThreadCtl()` and `ionotify()`).
+### 3.7 Autoconf cannot run target binaries (`PS029`)
 
-### 3.5 Confirmed-present APIs that must **not** be flagged
+`AC_TRY_RUN` / `AC_RUN_IFELSE` execute the compiled probe, which cannot work when the binary is for
+another instruction set. QNX documents cross-development as the normal mode —
 
-Verified in the inventory, therefore encoded as `status: present` (or omitted entirely):
+> "The QNX SDP supports cross-development, where you develop an application on your host system and
+> then transfer and debug the executable on your target hardware."
 
-| API | Note |
-|-----|------|
-| `pipe2()`, `gettid()`, `malloc_usable_size()`, `pthread_setname_np()`, `posix_fallocate()` | present in QNX 8.0 libc |
-| `strerror_r()` | present, but the declaration follows POSIX, not GNU — rule `PS040` is a *semantics* rule |
-| `select()`, `poll()`, `sigwaitinfo()`, `sigtimedwait()` | present — the portable fallbacks PortScout suggests |
+— so the generated `configure-qnx.sh` pre-answers the cache variables PortScout can derive
+(`ac_cv_func_*`, `ac_cv_header_*` for every absent/present family) and passes `--host=$TRIPLET`
+instead of pretending `configure` can run its own probes.
 
-### 3.6 Confirmed-absent APIs used by real Linux software
+### 3.8 Port I/O is not a syscall on QNX (`PS036`)
 
-Absent from all 26 letter pages (verified by `verify_rules.py`), each with a documented QNX
-replacement:
+`iopl()`, `ioperm()`, `outb()` are absent. The documented replacement is `mmap_device_io()` plus
+`ThreadCtl(_NTO_TCTL_IO, …)` to obtain I/O privilege for the calling thread — which is a design
+change (privilege held per thread, not per process), not a rename.
 
-| Linux API | QNX 8.0 status | Documented replacement |
-|-----------|----------------|------------------------|
-| `epoll_*` | absent | `ionotify()` + `MsgRegisterEvent()`, or `poll()` |
-| `eventfd()` | absent | self-pipe / `ChannelCreate()` + `SIGEV_PULSE` |
-| `timerfd_create()` | absent | `TimerCreate()` + `TimerSettime()` (+ `ionotify`) |
-| `signalfd()` | absent | `sigwaitinfo()` in a dedicated thread |
-| `sched_setaffinity()`, `pthread_setaffinity_np()` | absent | `ThreadCtl(_NTO_TCTL_RUNMASK, …)` |
-| `prctl()` / `<sys/prctl.h>` | absent | `ThreadCtl()`, `procmgr_ability()` |
-| `sendfile()` | absent | `read()`/`write()` loop, `mmap()`, or `devctl()` |
-| `qsort_r()` (glibc form) | absent | `qsort()` with a comparator context struct |
-| `strlcpy()`, `strlcat()`, `arc4random()`, `getrandom()` | absent | `snprintf()`, `/dev/random` |
-| `memfd_create()`, `statx()`, `accept4()`, `dup3()`, `copy_file_range()`, `splice()`, `io_uring_*` | absent | plain POSIX equivalents |
-| `<linux/*.h>`, `<sys/epoll.h>`, `<sys/eventfd.h>`, `<sys/signalfd.h>`, `<sys/timerfd.h>`, `<sys/syscall.h>`, `<execinfo.h>`, `<sys/sysinfo.h>` | absent | guarded includes, QNX headers |
+## 4. The nine rules the documentation does not settle
 
----
+`PS012` `sched_getcpu` · `PS013` `SCHED_DEADLINE/SCHED_IDLE/SCHED_BATCH` · `PS016` `/proc/self/*`
+paths · `PS017` `/sys/class/*` paths · `PS033` `O_TMPFILE/O_PATH/O_DIRECT` · `PS037`
+`MAP_HUGETLB/MAP_POPULATE/MAP_LOCKED/MAP_32BIT` · `PS038` `CLOCK_MONOTONIC_RAW/BOOTTIME/TAI` ·
+`PS039` `RTLD_DEEPBIND/RTLD_NOLOAD` · `PS043` `SOCK_CLOEXEC/MSG_NOSIGNAL/SO_REUSEPORT/dup3`.
 
-## 4. Rules deliberately marked `needs_verification`
+Each has a check in `qnx/probe/`:
 
-The brief says: do not invent. These are the cases where the documentation alone does not settle
-the question, so PortScout reports them as *informational* and the score weighs them at 0:
+* `probe.sh` compiles **and links** a snippet per rule (`qcc … -o t t.c`) — a compile-only test
+  would happily pass `accept4()` while missing `-lsocket`.
+* `probe.c` covers the runtime half (does `SOCK_CLOEXEC` actually get accepted by `socket()`?
+  does `MSG_NOSIGNAL` prevent `SIGPIPE`? does `/proc/self/exe` resolve?).
 
-| Rule | Why it cannot be settled from docs alone | What would settle it |
-|------|------------------------------------------|----------------------|
-| `PS050` `/proc/self/...` paths | QNX 8.0 does have a `/proc` filesystem with per-process entries, and `pidin` reads it, but the C Library Reference does not document a stable `/proc/self/maps` contract. | Run the probe on a live QNX 8.0 target (`qnx/probe/` reports `/proc/self` availability at runtime). |
-| `PS051` `SCHED_DEADLINE` / `SCHED_IDLE` | `sched_setscheduler()` is documented; the *set of accepted policies* is a kernel property. | Probe on target. |
-| `PS052` `O_TMPFILE` / `O_PATH` | `open()` is documented; these flag values are not enumerated as supported. | Probe compiles a 4-line program with the flag on QNX. |
-| `PS053` `MSG_NOSIGNAL` / `SOCK_CLOEXEC` | Same reason (socket flags are a header/target property). | Probe. |
-| `PS054` `<pty.h>`/`openpty()` | Not in the libc inventory under that name; QNX has `posix_openpt()`/`grantpt()`/`unlockpt()` documented. | Source-level confirmation of which of the two families the project uses. |
-| `PS021` link-line ordering | Single-pass linker is documented, but PortScout only sees a link line when a build file states one. | Generated-build verification on SDP. |
+Interpreting them (the probe prints exactly this): PASS on an `absent` rule means the port is
+easier than predicted; FAIL on a `present` rule is a real blocker. The probe's exit status is 0
+unless it could not run at all, so it is safe to run in CI as an information source.
 
-Every rule also carries `verified_by: "lib_ref_inventory" | "doc_quote" | "needs_verification"`, and
-`portscout rules --audit` prints the split, so reviewers can see the honesty ratio at a glance.
+## 5. Rules deliberately not shipped
 
----
+| Candidate | Why not |
+| --- | --- |
+| "rewrite `select()` to `ionotify()`" | `select()`/`poll()` are documented and work (on the same `IO_NOTIFY` message). Advice, not a portability difference. |
+| "`pthread_cancel` is unreliable" | True of many systems, not a QNX 8.0 documented difference — no citation, so no rule. |
+| "`fork()` is expensive" | Performance opinion. PortScout stays out of runtime semantics. |
+| "`SO_REUSEADDR` behaves differently" | Could not find a page that says so. Folded into `PS043` as `needs_verification` instead of asserting it. |
+| "`/dev/random` blocks" | Unverifiable from the docs build; what *is* documented is that `getrandom()`/`getentropy()` are absent (`PS021`), which is the claim we ship. |
 
-## 5. What this means for the product
-
-1. **Absence is provable.** Because the inventory is machine-readable, a rule that says "QNX has no
-   `sendfile()`" is checked, not asserted.
-2. **Presence rules matter as much as absence rules.** QNX 8.0 *has* `inotify` (with `libfsnotify`),
-   `pipe2`, `gettid`, `eventfd`-free `sigevent` pulses — flagging those as missing would make the
-   tool useless on real code. About a third of the rule database is therefore "present, but
-   different/needs a flag".
-3. **The QNX-native replacement is the product.** A list of errors is a linter; a port plan with
-   `ionotify`/pulse/`TimerCreate` snippets, an effort estimate and generated `qnx/build/` makefiles
-   is a tool that finishes the port.
-4. **Runtime confirmation closes the loop.** `qnx/probe/src/portscout_probe.c` (a real QNX 8.0
-   resource manager that registers `/dev/portscout`, delivers `SIGEV_PULSE` notifications and
-   measures timer jitter with `TimerCreate`) answers the `needs_verification` rules on a booted
-   QEMU image; `scripts/qnx-verify.sh` builds and runs it.
-
----
-
-## 6. Reproduce the evidence
+## 6. Reproducing the evidence
 
 ```bash
-# 1. Letter index pages for the whole C library (26 pages, HTTP 200 expected)
-for L in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
-  curl -sS -o "lib-$L.html" \
-    "https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/lib-$L.html"
-done
+# 1. Inventory (network). Writes src/portscout/data/qnx8_apinames.json
+python3 scripts/fetch_qnx_docs.py
 
-# 2. Confirm epoll is missing (expect: no match)
-grep -l 'epoll' lib-*.html || echo "epoll* absent from QNX 8.0 C Library Reference"
+# 2. Everything else, offline, from the inventory
+python3 scripts/verify_rules.py          # inventory + quote + URL checks
+portscout rules --audit                  # same, via the CLI
+portscout scan examples/linux-agent      # the demo tree
 
-# 3. Confirm ionotify -> epoll correspondence
-curl -sS "https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/ionotify.html" \
-  | grep -o 'corresponds to the Linux <[^>]*>epoll[^<]*'
-
-# 4. Rebuild the inventory snapshot used by the tool, then audit every rule
-python3 scripts/fetch_qnx_docs.py --out src/portscout/data/qnx8_apinames.json
-python3 scripts/verify_rules.py --rules src/portscout/data/rules.yaml --online
+# 3. The single page that proves the awkward case (accept4 in io-sock)
+curl -sS https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.io_sock/topic/socket_api.html \
+  | grep -o 'name([a-z_0-9]*)' | grep -c .
 ```
 
-`python3 scripts/verify_rules.py --online` is the gate: it re-fetches each cited URL, asserts
-HTTP 200, and re-checks presence/absence of the symbol. Offline it still runs the inventory check.
+`verify_rules.py` exits non-zero if any rule loses its evidence, which makes "the docs moved" a
+build failure instead of a slow decay into fiction.

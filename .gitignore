@@ -12,15 +12,15 @@ venv/
 .coverage
 htmlcov/
 
-# PortScout outputs (regenerated artifacts)
+# PortScout outputs (regenerated artifacts: `make demo`, `portscout generate`)
 out/
 *.scratch
+docs/demo/
+examples/*/qnx/
+.cache/
 
-# Upstream corpora cloned for examples (never committed; see examples/README.md for pinned refs)
+# Upstream corpora cloned for comparison (never committed)
 corpus/
 
 # Object files produced by QNX/Make builds
 *.o
-
-# Screenshot/recording working files
-screenshots/*.tmp.png

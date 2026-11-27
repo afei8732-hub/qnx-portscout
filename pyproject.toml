@@ -28,7 +28,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-portscout = ["data/*.yaml", "data/*.json"]
+portscout = ["data/*.yaml", "data/*.json", "probe/*.c", "probe/*.sh"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

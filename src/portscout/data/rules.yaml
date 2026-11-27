@@ -1,0 +1,1452 @@
+# PortScout rule database — QNX SDP 8.0 porting hazards for Linux-oriented C/C++ code.
+#
+# Every rule is a claim about QNX 8.0 plus the pattern that finds it. Claims must be auditable:
+#
+#   status: absent | present | different | needs_verification
+#   verified_by:
+#     lib_ref_inventory  -> `verify.absent` / `verify.present` are checked against the harvested
+#                           QNX 8.0 C Library Reference inventory (src/portscout/data/*.json)
+#     doc_quote          -> `doc_quote` is a sentence copied from `qnx_doc`
+#     docs_survey        -> header/flag/constant families are outside the name inventory; `details`
+#                           records what was searched and where
+#     needs_verification -> not settled by documentation alone; reported as informational, weight 0
+#
+#   family: rules that describe the same underlying porting decision share a family; the score
+#   penalises each family once (the worst rule in it), so `#include <sys/epoll.h>` + `epoll_wait()`
+#   is one problem, not two.
+#
+# Rules are verified against the live documentation by scripts/verify_rules.py.
+schema: 1
+doc_set: "QNX SDP 8.0"
+
+rules:
+  # ---------------------------------------------------------------- event notification -----
+  - id: PS001
+    title: "epoll_* I/O event loop — no epoll in QNX 8.0 libc"
+    category: event-notification
+    family: epoll
+    severity: critical
+    effort: 4
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/ionotify.html
+    doc_quote: >-
+      This function corresponds to the Linux epoll() function and BSD's kqueue(). The QNX OS
+      implementations of ionotify(), select(), and poll() are built on sending and handling the
+      same IO_NOTIFY message, so a server that supports one of them will generally support all of
+      them.
+    details: >-
+      epoll has no equivalent header or symbol in the QNX 8.0 C Library Reference. Ports usually
+      centralise the loop in one or two files (libuv: src/unix/linux.c, libevent: epoll.c), so the
+      work is bounded but real: ionotify() delivers an IO_NOTIFY-based sigevent, and a sigevent can
+      be a pulse, which lets you keep a single MsgReceive()-driven loop.
+    match:
+      kind: symbol
+      names:
+        [epoll_create, epoll_create1, epoll_ctl, epoll_wait, epoll_pwait, epoll_event, epoll_data]
+    verify:
+      absent: [epoll_create, epoll_create1, epoll_ctl, epoll_wait, epoll_pwait]
+      present: [ionotify, MsgRegisterEvent, MsgReceivePulse, poll, select]
+    replacement:
+      summary: >-
+        Send the readiness notification as a pulse via ionotify() + MsgRegisterEvent(), or fall back
+        to poll() when you have a small, fixed set of descriptors.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/ionotify.html
+      snippet: |
+        /* QNX 8.0 replacement for an epoll set: one channel, N armed descriptors. */
+        #include <sys/sigevent.h>
+        #include <sys/iomsg.h>
+        #include <unistd.h>
+
+        #define WAKE_PULSE (_PULSE_CODE_MINAVAIL + 1)
+
+        int chid = ChannelCreate(0);          /* don't want a channel? use poll() instead */
+        int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+
+        struct sigevent ev;
+        SIGEV_PULSE_INIT(&ev, coid, SIGEV_PULSE_PRIO_INHERIT, WAKE_PULSE, /*fd tag*/ 0);
+        MsgRegisterEvent(&ev, fd);            /* required before ionotify(), per the docs */
+        ionotify(fd, _NOTIFY_ACTION_POLLARM, _NOTIFY_COND_INPUT, &ev);
+
+        for (;;) {
+            struct _pulse pulse;
+            if (MsgReceivePulse(chid, &pulse, sizeof pulse, NULL) == 0) {
+                /* pulse.value.sival_int carries the fd tag; re-arm with ionotify() */
+            }
+        }
+    tags: [epoll, ionotify, pulses, event-loop]
+
+  - id: PS002
+    title: "<sys/epoll.h> — header does not exist on QNX 8.0"
+    category: event-notification
+    family: epoll
+    severity: high
+    effort: 3
+    status: absent
+    verified_by: docs_survey
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/ionotify.html
+    details: >-
+      QNX 8.0 ships no <sys/epoll.h>: the documented readiness APIs are select(), poll() and
+      ionotify(). Projects that include the header unconditionally fail to configure before any
+      epoll call is even compiled. Guard the include on __QNX__ (see PS030) and port the loop with
+      PS001, or disable the backend (libevent: EVENT__HAVE_EPOLL, libuv: UV_USE_IO_URING/EPOLL
+      feature checks).
+    match:
+      kind: header
+      headers: [sys/epoll.h]
+    verify:
+      absent: [epoll_create, epoll_ctl, epoll_wait]
+      present: [ionotify, poll]
+    replacement:
+      summary: >-
+        Guard the include and select a portable backend. With autoconf/CMake, probe for
+        sys/epoll.h rather than assuming it (see the generated qnx/build scaffolding).
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/poll.html
+      snippet: |
+        #if defined(__QNX__)
+        #  include <sys/iomsg.h>      /* ionotify() lives here + <unistd.h> */
+        #  include <unistd.h>
+        #else
+        #  include <sys/epoll.h>
+        #endif
+    tags: [epoll, headers, autoconf]
+
+  - id: PS003
+    title: "eventfd() — no eventfd on QNX 8.0; use a self-pipe or a pulse"
+    category: event-notification
+    family: eventfd
+    severity: high
+    effort: 3
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sigevent.html
+    details: >-
+      eventfd is used to wake an event loop from another thread or a signal handler. On QNX 8.0 a
+      pipe plus ionotify() gives the same "readable means wake up" semantics, and a
+      SIGEV_PULSE_INIT + MsgSendPulse() pair is cheaper still when the loop is already
+      MsgReceive()-based.
+    match:
+      kind: symbol
+      names: [eventfd, eventfd_write, eventfd_read]
+    verify:
+      absent: [eventfd, eventfd_write, eventfd_read]
+      present: [pipe2, ionotify, MsgSendPulse]
+    replacement:
+      summary: Self-pipe armed with ionotify(), or a pulse to the loop's channel.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sigevent.html
+      snippet: |
+        /* self-pipe variant (works with poll() too) */
+        int wake[2];
+        pipe2(wake, O_NONBLOCK | O_CLOEXEC);
+        ionotify(wake[0], _NOTIFY_ACTION_POLLARM, _NOTIFY_COND_INPUT, &ev);
+
+        static void wake_loop(void) {           /* thread-safe, async-signal-safe */
+            const uint64_t one = 1;
+            (void)!write(wake[1], &one, sizeof one);
+        }
+
+        /* pulse variant: no file descriptor at all */
+        MsgSendPulse(coid, SIGEV_PULSE_PRIO_INHERIT, WAKE_PULSE, 0);
+    tags: [eventfd, wakeup, pulses]
+
+  - id: PS004
+    title: "<sys/eventfd.h> — header does not exist on QNX 8.0"
+    category: event-notification
+    family: eventfd
+    severity: medium
+    effort: 1
+    status: absent
+    verified_by: docs_survey
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sigevent.html
+    details: >-
+      Follow-up of PS003 at include level: the header is gone before any eventfd() call compiles.
+      Guard it together with the code that uses it.
+    match:
+      kind: header
+      headers: [sys/eventfd.h]
+    verify:
+      absent: [eventfd]
+      present: [pipe2]
+    replacement:
+      summary: Drop the include; a pipe descriptor plus ionotify() replaces it.
+      snippet: |
+        #if !defined(__QNX__)
+        #  include <sys/eventfd.h>
+        #endif
+    tags: [eventfd, headers]
+
+  - id: PS005
+    title: "timerfd_* — timers on QNX 8.0 are sigevent based, not descriptors"
+    category: event-notification
+    family: timerfd
+    severity: high
+    effort: 3
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/timercreate.html
+    doc_quote: >-
+      CAUTION: Instead of using these kernel calls directly, consider calling timer_create().
+    details: >-
+      There is no timerfd on QNX 8.0: a timer is an object that delivers a sigevent, so it can post
+      a pulse straight into the event-loop channel or call a function in a thread — no descriptor,
+      no read() to drain it. The documented portable route is POSIX timer_create()/timer_settime();
+      the QNX kernel-call fast path is TimerCreate()/TimerSettime(), which the docs explicitly mark
+      as "consider timer_create() instead" for portable code.
+    match:
+      kind: symbol
+      names: [timerfd_create, timerfd_settime, timerfd_gettime, itimerspec]
+    verify:
+      absent: [timerfd_create, timerfd_settime, timerfd_gettime]
+      present: [timer_create, timer_settime, TimerCreate, TimerSettime]
+    replacement:
+      summary: >-
+        POSIX timer_create() + timer_settime() with SIGEV_PULSE (QNX extension) or SIGEV_SIGNAL;
+        TimerCreate()/TimerSettime() when you want the kernel call directly.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/timer_create.html
+      snippet: |
+        timer_t tid;
+        struct sigevent ev;
+        SIGEV_PULSE_INIT(&ev, coid, SIGEV_PULSE_PRIO_INHERIT, TIMER_PULSE, 0);
+        timer_create(CLOCK_MONOTONIC, &ev, &tid);          /* portable POSIX call */
+
+        struct itimerspec its = {
+            .it_value    = { .tv_sec = 0, .tv_nsec = 250 * 1000 * 1000 },  /* first shot */
+            .it_interval = { .tv_sec = 0, .tv_nsec = 250 * 1000 * 1000 },  /* repeat    */
+        };
+        timer_settime(tid, 0, &its, NULL);
+
+        /* kernel-call variant (QNX 8.0, needs <sys/neutrino.h>): */
+        /* TimerCreate(CLOCK_MONOTONIC, &ev, &tid);  TimerSettime(tid, 0, &its, NULL); */
+    tags: [timerfd, timers, pulses]
+
+  - id: PS006
+    title: "signalfd() — wait for signals with sigwaitinfo() instead"
+    category: event-notification
+    family: signalfd
+    severity: medium
+    effort: 2
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sigwaitinfo.html
+    details: >-
+      signalfd turns signals into a readable descriptor. QNX 8.0 supports blocking signal waits
+      (sigwaitinfo(), sigtimedwait(), sigwait()) and SIGEV_SIGNAL/SIGEV_THREAD, which covers the
+      same use case with a dedicated thread or a sigevent.
+    match:
+      kind: symbol
+      names: [signalfd, signalfd_siginfo]
+    verify:
+      absent: [signalfd]
+      present: [sigwaitinfo, sigtimedwait, sigwait, sigprocmask]
+    replacement:
+      summary: Block the signal in every thread, then sigwaitinfo() in the loop thread.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sigwaitinfo.html
+      snippet: |
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &set, NULL);   /* before creating other threads */
+
+        for (;;) {
+            siginfo_t info;
+            int sig = sigwaitinfo(&set, &info);   /* blocks; -1 on error */
+            if (sig == SIGTERM) break;
+        }
+    tags: [signalfd, signals]
+
+  - id: PS007
+    title: "inotify_* — available on QNX 8.0, but only via -lfsnotify + fsevmgr"
+    category: event-notification
+    family: inotify
+    severity: low
+    effort: 1
+    status: present
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/inotify_init.html
+    doc_quote: >-
+      These functions open the file /dev/fsnotify, which fsevmgr (the filesystem event manager)
+      creates and owns. If your process doesn't have read permission for this path or fsevmgr is
+      not running, these functions fail.
+    details: >-
+      Do not rewrite inotify code for QNX: link with -lfsnotify and make sure the fsevmgr service
+      is in your image (it is a normal QNX service, started the same way as other filesystem
+      managers). QNX documents inotify_init1() flags IN_NONBLOCK and IN_CLOEXEC.
+    match:
+      kind: symbol
+      names: [inotify_init, inotify_init1, inotify_add_watch, inotify_rm_watch]
+    verify:
+      present: [inotify_init, inotify_init1, inotify_add_watch, inotify_rm_watch]
+      absent: [epoll_create]
+    replacement:
+      summary: Keep the code, add the library and the service.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/inotify_init.html
+      snippet: |
+        # qnx/build/common.mk
+        LIBS += -lfsnotify
+
+        # image build (mkifs/mkqnximage .build file): start the filesystem event manager
+        [+script] startup-script = {
+            ... existing startup ...
+            fsevmgr &
+            waitfor /dev/fsnotify 10
+        }
+    tags: [inotify, fsnotify, fsevmgr, false-positive]
+
+  - id: PS008
+    title: "io_uring — no io_uring on QNX 8.0"
+    category: event-notification
+    family: io-uring
+    severity: medium
+    effort: 3
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/ionotify.html
+    details: >-
+      io_uring is a Linux kernel interface; QNX 8.0 has no equivalent and no <liburing.h> port in
+      the SDP. The QNX answer is the message-passing design: clients send messages to resource
+      managers, servers reply asynchronously — there is no submission/completion ring to emulate.
+    match:
+      kind: symbol
+      names: [io_uring_setup, io_uring_enter, io_uring_register, io_uring_queue_init, io_uring_submit]
+    verify:
+      absent: [io_uring_setup, io_uring_enter, io_uring_register]
+      present: [ionotify, MsgSend, MsgReceive]
+    replacement:
+      summary: Use MsgSend/MsgReceive with a resource manager, or poll()/ionotify() for fd workloads.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/c/channelcreate.html
+      snippet: |
+        /* The QNX equivalent of "submit and forget": send the request, let the
+           resource manager answer later (it may hold the message and reply when ready). */
+        ssize_t n = MsgSend(coid, &req, sizeof req, &reply, sizeof reply);
+    tags: [io-uring, message-passing]
+
+  # ------------------------------------------------------------ threads and processes -----
+  - id: PS009
+    title: "sched_setaffinity()/CPU_SET — use ThreadCtl(_NTO_TCTL_RUNMASK)"
+    category: threads-process
+    family: affinity
+    severity: high
+    effort: 3
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/threadctl.html
+    details: >-
+      QNX 8.0 expresses CPU affinity as a *runmask* manipulated with ThreadCtl(). The
+      pthread_setaffinity_np()/cpu_set_t API is a glibc/BSD extension that does not exist here.
+      Affinity is per thread and inherited by threads created afterwards, which is usually what
+      Linux ports expect from sched_setaffinity(pid, ...).
+    match:
+      kind: symbol
+      names:
+        [sched_setaffinity, sched_getaffinity, pthread_setaffinity_np,
+         pthread_getaffinity_np, cpu_set_t, CPU_ZERO, CPU_SET, CPU_ISSET]
+    verify:
+      absent: [sched_setaffinity, sched_getaffinity, pthread_setaffinity_np, pthread_getaffinity_np]
+      present: [ThreadCtl, SchedCtl]
+    replacement:
+      summary: ThreadCtl(_NTO_TCTL_RUNMASK, &rtmask) with the rtmask_t / RMSK_SET macros.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/multicore.html
+      snippet: |
+        #include <sys/neutrino.h>
+        #include <sys/syspage.h>
+
+        rtmask_t set;
+        RMSK_SET(2, &set);                      /* pin to CPU 2 (bit 2 of the runmask) */
+        if (ThreadCtl(_NTO_TCTL_RUNMASK, &set) == -1) {
+            /* errno == EINVAL if CPU 2 is not in the system's runmask */
+        }
+
+        /* read it back */
+        RMSK_EMPTY(set);
+        ThreadCtl(_NTO_TCTL_RUNMASK, &set);
+        if (RMSK_ISSET(2, &set)) { /* running on CPU 2 */ }
+    tags: [affinity, runmask, multicore]
+
+  - id: PS010
+    title: "prctl() / <sys/prctl.h> — ThreadCtl() and procmgr_ability() instead"
+    category: threads-process
+    family: prctl
+    severity: medium
+    effort: 2
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/procmgr_ability.html
+    details: >-
+      prctl is a grab bag of Linux per-process knobs. On QNX 8.0: thread name via
+      ThreadCtl(_NTO_TCTL_NAME), privileges via procmgr_ability(), CPU affinity via PS009, and
+      "don't dump" style flags via procmgr_ability()/setrlimit().
+    match:
+      kind: symbol
+      names: [prctl, PR_SET_NAME, PR_GET_NAME, PR_SET_DUMPABLE, PR_SET_PDEATHSIG, PR_SET_NO_NEW_PRIVS]
+    verify:
+      absent: [prctl]
+      present: [ThreadCtl, procmgr_ability]
+    replacement:
+      summary: ThreadCtl(_NTO_TCTL_NAME) for PR_SET_NAME, procmgr_ability() for privileges.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/threadctl.html
+      snippet: |
+        #include <sys/neutrino.h>
+        /* PR_SET_NAME equivalent: 16-byte thread name shown by pidin/top */
+        ThreadCtl(_NTO_TCTL_NAME, (void *)"io-worker");
+    tags: [prctl, threadctl]
+
+  - id: PS011
+    title: "syscall() / <sys/syscall.h> — no raw syscall layer on QNX 8.0"
+    category: threads-process
+    family: syscall
+    severity: high
+    effort: 4
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/c/channelcreate.html
+    doc_quote: >-
+      The ChannelCreate() function creates a channel that a thread can use to receive messages
+      from other threads and processes.
+    details: >-
+      Linux code sometimes calls syscall(SYS_gettid) or uses syscall() for newer syscalls. QNX 8.0
+      has no syscall() and no SYS_* numbering: kernel services are reached through the POSIX calls
+      and through message passing (MsgSend/MsgReceive), so replace each call with the documented
+      API (gettid() exists on QNX 8.0, see PS043) or with a message to a resource manager.
+    match:
+      kind: symbol
+      names: [syscall]
+    verify:
+      absent: [syscall]
+      present: [MsgSend, MsgReceive, gettid]
+    replacement:
+      summary: Replace with the documented libc call, or implement the operation as a message.
+      snippet: |
+        /* before */  pid_t t = (pid_t)syscall(SYS_gettid);
+        /* after  */  pid_t t = gettid();          /* documented in QNX 8.0 libc */
+
+        /* before */  syscall(SYS_foo, a, b);
+        /* after  */  MsgSend(coid, &req, sizeof req, &reply, sizeof reply);
+    tags: [syscall, message-passing]
+
+  - id: PS012
+    title: "sched_getcpu() — query the runmask with ThreadCtl()"
+    category: threads-process
+    family: sched-cpu
+    severity: low
+    effort: 2
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/threadctl.html
+    details: >-
+      sched_getcpu() is not documented in the QNX 8.0 C Library Reference. ThreadCtl() can report
+      and set a runmask, but whether the kernel exposes "which CPU am I on right now" to user space
+      is not stated in the documentation — SchedCtl(SCHED_GET_LOAD) gives per-CPU load, not the
+      caller's CPU. Verify on target with qnx/probe before relying on it.
+    match:
+      kind: symbol
+      names: [sched_getcpu, rseq]
+    verify:
+      absent: [sched_getcpu]
+      present: [ThreadCtl, SchedCtl]
+    replacement:
+      summary: >-
+        Needs verification on QNX 8.0. Restructure code that only uses the CPU id for logging or
+        for per-CPU counters to use ThreadCtl(_NTO_TCTL_RUNMASK) + a single lock instead.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/threadctl.html
+      snippet: |
+        rtmask_t mask;
+        RMSK_EMPTY(mask);
+        ThreadCtl(_NTO_TCTL_RUNMASK, &mask);    /* the set the thread may run on */
+    tags: [sched_getcpu, runmask, needs-verification]
+
+  - id: PS013
+    title: "SCHED_DEADLINE / SCHED_IDLE / SCHED_BATCH — QNX policies differ"
+    category: threads-process
+    family: sched-policy
+    severity: medium
+    effort: 2
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sched_setscheduler.html
+    details: >-
+      QNX documents sched_setscheduler() and the POSIX policies (SCHED_FIFO, SCHED_RR,
+      SCHED_OTHER, and QNX's SCHED_SPORADIC), but the documentation does not enumerate which
+      Linux-only policy constants are accepted. Code that requests SCHED_DEADLINE/SCHED_IDLE/
+      SCHED_BATCH must be verified on target (the probe reports what sched_setscheduler() accepts).
+    match:
+      kind: symbol
+      names: [SCHED_DEADLINE, SCHED_IDLE, SCHED_BATCH, SCHED_RESET_ON_FORK]
+    verify:
+      present: [sched_setscheduler, sched_getscheduler, sched_get_priority_max]
+    replacement:
+      summary: Map to SCHED_FIFO + priority, or to SCHED_SPORADIC (QNX-specific) for budgeted work.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sched_setscheduler.html
+      snippet: |
+        struct sched_param p = { .sched_priority = 20 };
+        sched_setscheduler(0, SCHED_FIFO, &p);
+
+        /* QNX's SCHED_SPORADIC: bounded budget for a server thread */
+        /* struct sched_param has sched_ss_* fields when _QNX_SOURCE is defined */
+    tags: [scheduling, needs-verification]
+
+  - id: PS014
+    title: "setpriority()/getpriority() — nice() + SchedSet() on QNX 8.0"
+    category: threads-process
+    family: priority
+    severity: low
+    effort: 2
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/schedset.html
+    details: >-
+      setpriority()/getpriority() are not in the QNX 8.0 C Library Reference (nice() is). QNX
+      exposes scheduling through SchedSet()/SchedCtl(), which is more expressive than Unix nice
+      values — and priority means something different here: it drives the real-time scheduler.
+    match:
+      kind: symbol
+      names: [setpriority, getpriority]
+    verify:
+      absent: [setpriority, getpriority]
+      present: [nice, SchedSet, SchedCtl]
+    replacement:
+      summary: SchedSet(pid, tid, policy, priority) for a thread, nice() as the closest drop-in.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/schedset.html
+      snippet: |
+        #include <sys/neutrino.h>
+        /* lower this thread's priority instead of renice */
+        SchedSet(0, 0, SCHED_NOCHANGE, /*priority*/ 10);
+    tags: [priority, scheduler]
+
+  - id: PS015
+    title: "sendfile()/splice()/copy_file_range() — copy with read()/write() or mmap()"
+    category: filesystem-io
+    family: sendfile
+    severity: high
+    effort: 4
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/r/read.html
+    details: >-
+      The zero-copy file-to-socket helpers are Linux-specific; none of sendfile(), sendfile64(),
+      splice(), tee(), vmsplice() or copy_file_range() is documented for QNX 8.0. Port them to a
+      bounded read()/write() loop (or mmap() the file and write the mapping in chunks); with a QNX
+      resource manager you can also pass the work as a message and let the server stream it.
+    match:
+      kind: symbol
+      names: [sendfile, sendfile64, splice, tee, vmsplice, copy_file_range]
+    verify:
+      absent: [sendfile, sendfile64, splice, tee, vmsplice, copy_file_range]
+      present: [read, write, readv, writev, mmap]
+    replacement:
+      summary: Chunked read()/write() loop (8–64 KiB), or mmap() + write() for big static files.
+      snippet: |
+        static int copy_fd(int in, int out) {
+            char buf[64 * 1024];
+            ssize_t n;
+            while ((n = read(in, buf, sizeof buf)) > 0) {
+                char *p = buf;
+                while (n > 0) {
+                    ssize_t w = write(out, p, (size_t)n);
+                    if (w < 0) { if (errno == EINTR) continue; return -1; }
+                    p += w; n -= w;
+                }
+            }
+            return n < 0 ? -1 : 0;
+        }
+    tags: [sendfile, zero-copy, io]
+
+  # ---------------------------------------------------------------- filesystem and I/O -----
+  - id: PS016
+    title: "/proc/self/... and /proc/<pid>/... paths — not a documented QNX contract"
+    category: filesystem-io
+    family: procfs
+    severity: medium
+    effort: 2
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.utilities/topic/p/pidin.html
+    details: >-
+      QNX has a /proc filesystem and pidin(1) reads process information from it, but the C Library
+      Reference does not document Linux-style files such as /proc/self/maps, /proc/self/stat or
+      /proc/meminfo as a stable interface. Code that parses them must be verified on a QNX 8.0
+      target; the portable replacement is the API the file stands in for (getrusage(), ClockId(),
+      readlink("/proc/self/exe") -> use getcwd()/argv[0] or the process's ELF header) or a message
+      to the process manager.
+    match:
+      kind: path
+      patterns:
+        - '"/proc/self/[A-Za-z0-9_./-]*"'
+        - '"/proc/%[a-z0-9]*"'
+        - '"/proc/[0-9%A-Za-z_]+/(maps|stat|status|cmdline|fd|mem|exe)"'
+        - '"/proc/(meminfo|cpuinfo|stat|loadavg|mounts|net/)"'
+    verify:
+      present: [getrusage, ClockId, getcwd]
+    replacement:
+      summary: Replace the /proc parse with the API it emulates; verify anything else on target.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.utilities/topic/p/pidin.html
+      snippet: |
+        /* memory usage without /proc/self/statm */
+        struct rusage ru;
+        getrusage(RUSAGE_SELF, &ru);
+
+        /* CPU-time clock without /proc/self/stat */
+        struct timespec now;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
+
+        /* "which binary am I?" without /proc/self/exe */
+        extern char **environ;
+        /* use the path your supervisor started you with, or /proc/self/exe on target
+           only after confirming it exists (qnx/probe reports it) */
+    tags: [procfs, needs-verification]
+
+  - id: PS017
+    title: "/sys/class/... sysfs paths — no sysfs on QNX 8.0"
+    category: filesystem-io
+    family: sysfs
+    severity: medium
+    effort: 3
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/d/devctl.html
+    details: >-
+      Device discovery on Linux goes through sysfs; on QNX the device tree is the /dev namespace
+      populated by resource managers, and device properties are read with devctl(DCMD_*) on the
+      device node. Code that walks /sys/class/net, /sys/block or /sys/bus must be rewritten against
+      the QNX drivers it actually needs — verify which drivers your image provides before porting.
+    match:
+      kind: path
+      patterns:
+        - '"/sys/(class|bus|devices|block|fs|kernel|module|power)/[A-Za-z0-9_./-]*"'
+    verify:
+      present: [devctl, opendir, readdir]
+    replacement:
+      summary: Enumerate /dev with opendir()/readdir(); read properties with devctl(DCMD_*).
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/d/devctl.html
+      snippet: |
+        /* Linux: open("/sys/class/net/eth0/address")
+           QNX:   query the interface through its device node / stack API */
+        int fd = open("/dev/io-sock", O_RDWR);
+        /* or use the documented networking ioctl/getifaddrs() path for the io-sock stack */
+    tags: [sysfs, devctl, needs-verification]
+
+  - id: PS018
+    title: "<linux/*.h> and <asm/*.h> kernel headers — not available on QNX 8.0"
+    category: headers-macros
+    family: linux-headers
+    severity: high
+    effort: 3
+    status: absent
+    verified_by: docs_survey
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_ConformingToStandards.html
+    doc_quote: >-
+      The header files supplied with the C library provide the proper declarations for the functions
+      and for the number and types of arguments used with them.
+    details: >-
+      QNX 8.0 ships POSIX and QNX headers; there is no kernel uapi tree, so <linux/...> and
+      <asm/...> includes (if_tun.h, if_arp.h, sockios.h, version.h, input.h…) fail immediately.
+      Survey of the 2 025 documented QNX 8.0 APIs: no API is declared in a linux/ header. Replace
+      the constants you need with their QNX equivalents (net/if.h, sys/sockio.h, hw/... headers)
+      or drop the include and let the feature be disabled.
+    match:
+      kind: regex
+      patterns:
+        - '^[ \t]*#[ \t]*include[ \t]*[<"](?:linux|asm)/[A-Za-z0-9_./-]+[>"]'
+    verify:
+      present: [ioctl, devctl]
+    replacement:
+      summary: >-
+        Guard the include on __linux__ and provide the QNX branch (net/if.h, sys/sockio.h,
+        sys/neutrino.h). Feature-probe the include in CMake/autoconf instead of assuming it.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_ConformingToStandards.html
+      snippet: |
+        #if defined(__linux__)
+        #  include <linux/if_tun.h>
+        #elif defined(__QNX__)
+        #  include <net/if.h>        /* interface flags/ioctls */
+        #  include <sys/sockio.h>
+        #endif
+    tags: [headers, linux-uapi]
+
+  - id: PS019
+    title: "ioctl() with Linux driver request codes — devctl() on QNX 8.0"
+    category: filesystem-io
+    family: ioctl
+    severity: low
+    effort: 3
+    status: different
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/d/devctl.html
+    details: >-
+      ioctl() exists on QNX 8.0, but device request numbers are driver-defined: a Linux
+      driver's _IOW('T', 1, int) means nothing to a QNX resource manager. QNX device control uses
+      devctl() with DCMD_* codes that the resource manager implements (_IO_DEVCTL messages), and
+      the socket stack uses its own ioctls (see <sys/sockio.h>). Review every ioctl() call: the
+      ones on sockets are usually fine, the ones on files/devices need a QNX driver counterpart.
+    match:
+      kind: symbol
+      names: [ioctl, ioctlsocket]
+    verify:
+      present: [ioctl, devctl]
+    replacement:
+      summary: Talk to the QNX resource manager with devctl(); keep ioctl() for socket-level calls.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/d/devctl.html
+      snippet: |
+        /* client side */
+        my_msg_t msg = { .op = MY_OP_SET_MODE, .mode = 3 };
+        int flags = 0;
+        if (devctl(fd, DCMD_MY_SET_MODE, &msg, sizeof msg, &flags) != EOK) { /* ... */ }
+
+        /* resource manager side */
+        case _IO_DEVCTL:
+            switch (msg->i.dcmd) {
+            case DCMD_MY_SET_MODE: /* read the payload from msg->i.data */ break;
+            }
+    tags: [ioctl, devctl, drivers]
+
+  - id: PS020
+    title: "memfd_create() — use shm_open() on QNX 8.0"
+    category: filesystem-io
+    family: memfd
+    severity: medium
+    effort: 2
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/shm_open.html
+    details: >-
+      memfd_create() (anonymous, seekable, shareable memory file) has no QNX 8.0 counterpart.
+      shm_open() gives a named shared-memory object with a file descriptor; you can shm_unlink()
+      immediately after opening so the name disappears while the descriptor keeps the object alive —
+      the same pattern memfd ports need.
+    match:
+      kind: symbol
+      names: [memfd_create, MFD_CLOEXEC, MFD_ALLOW_SEALING]
+    verify:
+      absent: [memfd_create]
+      present: [shm_open, shm_unlink, ftruncate]
+    replacement:
+      summary: shm_open() + shm_unlink() (optionally /dev/shmem) instead of an anonymous memfd.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/shm_open.html
+      snippet: |
+        char name[64];
+        snprintf(name, sizeof name, "/memfd-%d", getpid());
+        int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        shm_unlink(name);                     /* name gone, fd still valid                 */
+        ftruncate(fd, size);
+        void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    tags: [memfd, shared-memory]
+
+  - id: PS021
+    title: "getrandom()/arc4random()/getentropy() — read /dev/random on QNX 8.0"
+    category: filesystem-io
+    family: random
+    severity: medium
+    effort: 1
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/r/random.html
+    details: >-
+      None of getrandom(), getentropy() or the arc4random() family is documented for QNX 8.0.
+      random()/srandom() exist but are not cryptographic. The documented QNX way to obtain strong
+      randomness is to read /dev/random (blocking) — /dev/urandom exists for non-blocking use.
+    match:
+      kind: symbol
+      names: [getrandom, getentropy, arc4random, arc4random_buf, arc4random_uniform, arc4random_stir]
+    verify:
+      absent: [getrandom, getentropy, arc4random, arc4random_buf, arc4random_uniform]
+      present: [random, srandom]
+    replacement:
+      summary: read() from /dev/random (or /dev/urandom) into your buffer.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/r/random.html
+      snippet: |
+        static int get_random(void *buf, size_t len) {
+            int fd = open("/dev/random", O_RDONLY);
+            if (fd < 0) return -1;
+            size_t off = 0;
+            while (off < len) {
+                ssize_t n = read(fd, (char *)buf + off, len - off);
+                if (n <= 0) { if (n < 0 && errno == EINTR) continue; close(fd); return -1; }
+                off += (size_t)n;
+            }
+            close(fd);
+            return 0;
+        }
+    tags: [random, crypto]
+
+  - id: PS022
+    title: "qsort_r() — no glibc-style qsort_r on QNX 8.0"
+    category: filesystem-io
+    family: qsort-r
+    severity: low
+    effort: 2
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/q/qsort.html
+    details: >-
+      qsort_r() is a glibc/BSD extension whose argument order even differs between the two, and it
+      is not documented for QNX 8.0. Sort a vector of (key, pointer) structs, or keep the context
+      in a thread-local/static variable and use plain qsort().
+    match:
+      kind: symbol
+      names: [qsort_r]
+    verify:
+      absent: [qsort_r]
+      present: [qsort, bsearch]
+    replacement:
+      summary: Sort (key, value) pairs, or use a thread-local context with qsort().
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/q/qsort.html
+      snippet: |
+        struct kv { unsigned key; void *val; };
+        static int by_key(const void *a, const void *b) {
+            const struct kv *x = a, *y = b;
+            return (x->key > y->key) - (x->key < y->key);
+        }
+        qsort(items, n, sizeof items[0], by_key);
+    tags: [qsort, libc-differences]
+
+  - id: PS023
+    title: "strerror_r() — QNX returns int (POSIX), not the GNU char* variant"
+    category: headers-macros
+    family: strerror-r
+    severity: low
+    effort: 1
+    status: different
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/strerror_r.html
+    details: >-
+      strerror_r() exists on QNX 8.0 with the POSIX signature (returns int, fills the caller's
+      buffer). glibc's non-POSIX variant returns char* and may ignore the buffer; code that assigns
+      the result to a char* compiles on Linux and fails here. The macro guards typically involved
+      are _GNU_SOURCE and __USE_GNU.
+    match:
+      kind: symbol
+      names: [strerror_r]
+    verify:
+      present: [strerror_r]
+    replacement:
+      summary: Use the POSIX form — check the return value, then print the buffer.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/strerror_r.html
+      snippet: |
+        /* before (GNU):  const char *s = strerror_r(err, buf, sizeof buf);
+           after (POSIX): */
+        char buf[128];
+        if (strerror_r(err, buf, sizeof buf) != 0) snprintf(buf, sizeof buf, "errno %d", err);
+        log_error("%s", buf);
+    tags: [strerror_r, posix, glibc]
+
+  - id: PS024
+    title: "<execinfo.h> / backtrace() — not available on QNX 8.0"
+    category: headers-macros
+    family: execinfo
+    severity: medium
+    effort: 2
+    status: absent
+    verified_by: docs_survey
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/slog2f.html
+    details: >-
+      backtrace()/backtrace_symbols() are glibc conveniences that do not exist in QNX 8.0 (surveyed:
+      no such name in 2 025 documented APIs, no <execinfo.h>). For crash diagnostics QNX uses the
+      dumper service plus slog2 logging: log a marker with slog2f(), then read the core with gdb or
+      the IDE. Crashes inside a process are collected by dumper, not by the process itself.
+    match:
+      kind: regex
+      patterns:
+        - '^[ \t]*#[ \t]*include[ \t]*[<"]execinfo\.h[>"]'
+        - '(?<![\w$])backtrace(?:_symbols|_symbols_fd)?[ \t]*\('
+    verify:
+      absent: [backtrace, backtrace_symbols]
+      present: [slog2f, slog2c]
+    replacement:
+      summary: Log with slog2f() and let the QNX dumper service capture the crash.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/slog2f.html
+      snippet: |
+        #include <sys/slog2.h>
+        static slog2_buffer_t buf;
+        slog2_register_set_default(&buf, "myapp");
+        slog2f(buf, 0, 0, "fatal: %s (errno %d)", what, errno);
+        /* the crash itself is captured by the dumper service into a core file */
+    tags: [backtrace, logging, dumper]
+
+  - id: PS025
+    title: "<ucontext.h> makecontext()/swapcontext() — use threads on QNX 8.0"
+    category: threads-process
+    family: ucontext
+    severity: high
+    effort: 4
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/pthread_create.html
+    details: >-
+      getcontext(), setcontext(), makecontext() and swapcontext() are not documented for QNX 8.0.
+      Coroutine/fiber libraries built on ucontext (older libco, some boost.context backends, lwan)
+      must switch to the pthread/fiber backend, or implement explicit state machines. QNX threads
+      are cheap and each has its own stack, which is the intended design.
+    match:
+      kind: symbol
+      names: [getcontext, setcontext, makecontext, swapcontext, ucontext_t]
+    verify:
+      absent: [getcontext, setcontext, makecontext, swapcontext]
+      present: [pthread_create, pthread_attr_setstacksize]
+    replacement:
+      summary: Use pthreads (one stack per thread) or an explicit state machine.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/pthread_create.html
+      snippet: |
+        pthread_t t;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 64 * 1024);   /* QNX threads are cheap */
+        pthread_create(&t, &attr, coroutine_main, ctx);
+    tags: [ucontext, coroutines, threads]
+
+  - id: PS026
+    title: "vfork() — use posix_spawn() on QNX 8.0"
+    category: threads-process
+    family: vfork
+    severity: low
+    effort: 2
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/posix_spawn.html
+    details: >-
+      vfork() is not part of the QNX 8.0 C Library Reference. posix_spawn() is the documented and
+      much cheaper way to start a process on QNX (it performs the message-based process creation
+      directly), and it avoids the fork()+exec() address-space copy entirely.
+    match:
+      kind: symbol
+      names: [vfork]
+    verify:
+      absent: [vfork]
+      present: [posix_spawn, posix_spawnp]
+    replacement:
+      summary: posix_spawn()/posix_spawnp() with file actions and attributes.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/posix_spawn.html
+      snippet: |
+        posix_spawnattr_t attr;
+        posix_spawn_file_actions_t fa;
+        pid_t pid;
+        posix_spawnattr_init(&attr);
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+        posix_spawn(&pid, "/usr/bin/myhelper", &fa, &attr, argv, environ);
+    tags: [vfork, posix_spawn]
+
+  # --------------------------------------------------------------------- build system -----
+  - id: PS027
+    title: "-lrt / -ldl / -lpthread link flags — libc covers all of it on QNX 8.0"
+    category: build-system
+    family: link-flags
+    severity: low
+    effort: 1
+    status: different
+    verified_by: doc_quote
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_LINKINGYOUR.html
+    doc_quote: >-
+      To link your application against a library, use the -l option to qcc, omitting the lib prefix
+      and any extension from the library's name. For example, to link against libsocket, specify
+      -l socket. You can specify more than one -l option. The qcc configuration files might specify
+      some libraries for you; for example, qcc usually links against libc.
+    details: >-
+      Linux projects add -lrt/-ldl/-lpthread out of habit. On QNX 8.0 the clock, timer, dl* and
+      pthread symbols all live in libc, which qcc links automatically; the flags are at best
+      no-ops and at worst link failures if the stub libraries are not installed. -lsocket IS valid
+      on QNX (libsocket) and must not be stripped. The generated qnx/build scaffolding removes the
+      three Linux-only flags and keeps everything else.
+    match:
+      kind: build_flag
+      flags: [-lrt, -ldl, -lpthread, -lpthreads, -lc_r, -lutil]
+    verify:
+      present: [dlopen, pthread_create, clock_gettime, TimerCreate]
+    replacement:
+      summary: Drop the flags in the QNX build; qcc links libc by default.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_LINKINGYOUR.html
+      snippet: |
+        # Linux                        # QNX 8.0
+        cc app.c -o app \              qcc -Vgcc_ntox86_64 app.c -o app
+           -lpthread -lrt -ldl         # libc already provides all of it
+    tags: [link-flags, qcc, build]
+
+  - id: PS028
+    title: "-march=native / -mtune=native — meaningless (and harmful) when cross-compiling"
+    category: build-system
+    family: native-flags
+    severity: medium
+    effort: 1
+    status: different
+    verified_by: doc_quote
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_SELFORCROSS.html
+    doc_quote: >-
+      You compile it for AArch64 with the single line: qcc -V gcc_ntoaarch64le hello.c -o hello
+    details: >-
+      The target CPU is selected by the qcc -V<gcc_nto...> variant, not by host CPU detection. A
+      configure script that bakes in -march=native from the build machine produces binaries tuned
+      for the wrong CPU (or fails to assemble). Pass an explicit -mcpu=/-march= for the target, or
+      nothing at all.
+    match:
+      kind: regex
+      patterns: ['-m(?:arch|tune|cpu)=(?:native|host)\b']
+      file_globs:
+        [CMakeLists.txt, Makefile, Makefile.am, configure.ac, configure.in, "*.mk", "*.cmake", "*.sh"]
+    verify:
+      present: [ThreadCtl]
+    replacement:
+      summary: QNX selects the target with qcc -Vgcc_nto<x>_<y>; add an explicit -mcpu= when needed.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.utilities/topic/q/qcc.html
+      snippet: |
+        # qnx/build/common.mk
+        CFLAGS += -O2                     # no -march=native
+        CC      = qcc -Vgcc_ntox86_64     # target chosen by the -V variant
+    tags: [cross-compile, cflags]
+
+  - id: PS029
+    title: "AC_TRY_RUN / AC_RUN_IFELSE — cannot execute target binaries at configure time"
+    category: build-system
+    family: autoconf-run
+    severity: medium
+    effort: 2
+    status: different
+    verified_by: doc_quote
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_SELFORCROSS.html
+    doc_quote: >-
+      The QNX SDP supports cross-development, where you develop an application on your host system
+      and then transfer and debug the executable on your target hardware.
+    details: >-
+      Autoconf's run-time tests compile and execute a program. When cross-compiling for QNX 8.0 the
+      target binary cannot run on the host, so every AC_TRY_RUN/AC_RUN_IFELSE needs a cached answer
+      (ac_cv_* variable) or a compile-only check (AC_COMPILE_IFELSE). Autotools will otherwise warn
+      and pick the wrong branch. The generated qnx/build scaffolding sets the usual cache variables
+      and calls configure with --host.
+    match:
+      kind: regex
+      patterns: ['\bAC_(?:TRY_RUN|RUN_IFELSE)\b']
+      file_globs: [configure.ac, configure.in, configure, "*.m4", "*.ac"]
+    verify:
+      present: [posix_spawn]
+    replacement:
+      summary: Provide ac_cv_* answers, or convert the test to AC_COMPILE_IFELSE.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_SELFORCROSS.html
+      snippet: |
+        ./configure --host=x86_64-unknown-nto-qnx8.0.0 \
+                    ac_cv_func_epoll_create=no \
+                    ac_cv_func_eventfd=no \
+                    ac_cv_func_sendfile=no
+    tags: [autoconf, cross-compile, build]
+
+  - id: PS030
+    title: "#ifdef __linux__ branch with no __QNX__ branch"
+    category: headers-macros
+    family: linux-guards
+    severity: medium
+    effort: 2
+    status: different
+    verified_by: doc_quote
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_Neutrino_specific.html
+    doc_quote: >-
+      The qcc utility defines the __QNX__ preprocessor symbol (or manifest constant) to allow you to
+      specify QNX OS -specific code. Starting with QNX OS 8.0, its value represents the API released
+      version with the decimal points removed (e.g., 801 represents version 8.0.1).
+    details: >-
+      QNX is not Linux, BSD or macOS, so a file with only __linux__/__GLIBC__ branches silently
+      falls through to the generic (often broken) path. Each __linux__ guard is a decision point
+      that needs a __QNX__ branch — or, better, a feature test. Note the value encodes the version:
+      __QNX__ >= 800 for QNX 8.0.
+    match:
+      kind: macro_guard
+      patterns:
+        - '(?m)^[ \t]*#[ \t]*(?:if|ifdef|elif)[^\n]*\b(?:__linux__|__linux|__gnu_linux__|__GLIBC__|linux)\b'
+    verify:
+      present: [ThreadCtl]
+    replacement:
+      summary: Add an explicit __QNX__ branch (and prefer feature probes where possible).
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_Neutrino_specific.html
+      snippet: |
+        #if defined(__linux__)
+        #  define HAVE_EPOLL 1
+        #elif defined(__QNX__) && (__QNX__ >= 800)
+        #  define HAVE_IONOTIFY 1        /* QNX 8.0 or later */
+        #else
+        #  define HAVE_POLL_ONLY 1
+        #endif
+    tags: [preprocessor, guards, portability]
+
+  - id: PS031
+    title: "-std=c11/c17/gnu++17 without _QNX_SOURCE hides the QNX extensions"
+    category: build-system
+    family: feature-macros
+    severity: medium
+    effort: 2
+    status: different
+    verified_by: doc_quote
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_ConformingToStandards.html
+    doc_quote: >-
+      If you want to conform to a given language standard, you can use the -std= language option for
+      qcc. This option can cause certain portions of the header files to be omitted, which is likely
+      to cause problems because functions that are defined by POSIX or that are specific to QNX OS
+      won't be defined.
+    details: >-
+      With no -std= option qcc defines _QNX_SOURCE and exposes everything, including ThreadCtl(),
+      ionotify() and the sys/neutrino.h family. Adding a strict -std= turns that off, so QNX-specific
+      code stops compiling with confusing "implicit declaration" errors. Either keep the default or
+      add -D_QNX_SOURCE alongside -std=.
+    match:
+      kind: regex
+      patterns: ['-std=(?:c|gnu|c\+\+|gnu\+\+)\+{0,2}\d+[a-z]*', '-ansi\b']
+      file_globs: [CMakeLists.txt, Makefile, Makefile.am, configure.ac, "*.mk", "*.cmake"]
+    verify:
+      present: [ThreadCtl, ionotify]
+    replacement:
+      summary: Add -D_QNX_SOURCE to the QNX build when a strict -std= is used.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/devel_ConformingToStandards.html
+      snippet: |
+        # qnx/build/common.mk
+        CFLAGS += -D_QNX_SOURCE          # keep QNX extensions visible with -std=c11
+    tags: [feature-macros, standards, qcc]
+
+  - id: PS032
+    title: "stat64()/open64()/lseek64()/off64_t — present on QNX 8.0, no change needed"
+    category: filesystem-io
+    family: largefile
+    severity: info
+    effort: 1
+    status: present
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/stat.html
+    details: >-
+      Presence rule, reported for completeness: QNX 8.0 is 64-bit-only and documents the *64
+      aliases (stat64, fstat64, open64, lseek64) as well as POSIX 2008 large-file support, so
+      _LARGEFILE64_SOURCE code keeps working. Nothing to change; the report lists it so the reader
+      can see what was checked and found portable.
+    match:
+      kind: symbol
+      names: [stat64, fstat64, open64, lseek64, off64_t, _LARGEFILE64_SOURCE]
+    verify:
+      present: [stat64, fstat64, open64, lseek64, stat, fstat]
+    replacement:
+      summary: No change. Keep the code; QNX 8.0 is 64-bit only.
+      snippet: ""
+    tags: [largefile, no-change, presence]
+
+  - id: PS033
+    title: "O_TMPFILE / O_PATH / O_DIRECT — open() flags need verification on QNX 8.0"
+    category: filesystem-io
+    family: open-flags
+    severity: low
+    effort: 1
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/o/open.html
+    details: >-
+      open() is documented for QNX 8.0, but these flag *values* are not enumerated in the reference
+      page, and the C Library Reference index covers API names, not macro constants. Verify on
+      target (the probe compiles a snippet using the flag). O_TMPFILE and O_PATH are Linux ideas
+      with no clear QNX semantics; O_DIRECT has no meaning without the Linux page-cache model.
+    match:
+      kind: symbol
+      names: [O_TMPFILE, O_PATH, O_DIRECT, O_DSYNC, O_RSYNC]
+    verify:
+      present: [open]
+    replacement:
+      summary: >-
+        Needs verification: use a named temporary file (mkstemp) instead of O_TMPFILE, and normal
+        open() instead of O_PATH.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/o/open.html
+      snippet: |
+        char tmpl[] = "/tmp/scratch-XXXXXX";
+        int fd = mkstemp(tmpl);          /* replaces O_TMPFILE */
+        unlink(tmpl);                    /* anonymous from here on */
+    tags: [open-flags, needs-verification]
+
+  - id: PS034
+    title: "accept4() — present on QNX 8.0, via -lsocket (io-sock)"
+    category: headers-macros
+    family: accept4
+    severity: low
+    effort: 1
+    status: present
+    verified_by: doc_quote
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.io_sock/topic/socket_api.html
+    doc_quote: >-
+      The io-sock networking stack provides socket functions ported from FreeBSD as well as
+      io-sock -specific ones.
+    details: >-
+      Presence rule, and a false-positive trap worth knowing: the C Library Reference index does
+      not list accept4(), but the io-sock guide's Socket API chapter does, so the call is
+      available on QNX 8.0 as part of the FreeBSD-derived networking stack. What is needed is the
+      link line (-lsocket); the code itself does not have to change. This rule exists so that a
+      port does not "fix" a non-problem — and so the report says which library provides it.
+    match:
+      kind: symbol
+      names: [accept4]
+    verify:
+      present: [accept4, socket, accept]
+    replacement:
+      summary: Keep the call; link with -lsocket (io-sock).
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.io_sock/topic/socket_api.html
+      snippet: |
+        # qnx/build/common.mk
+        LIBS += -lsocket            # io-sock provides accept4() and the BSD socket API
+
+        /* portable fallback if you must also build against something older */
+        int c = accept(fd, &sa, &len);
+        if (c >= 0) fcntl(c, F_SETFD, FD_CLOEXEC);
+    tags: [sockets, io-sock, false-positive, presence]
+
+  - id: PS035
+    title: "statx()/openat2()/close_range() — newer Linux syscalls, not documented"
+    category: filesystem-io
+    family: linux-syscalls
+    severity: low
+    effort: 1
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/stat.html
+    details: >-
+      statx(), openat2() and close_range() are recent Linux system calls with no reference page in
+      the QNX 8.0 C Library Reference. The *at() family that does exist on QNX 8.0 (openat,
+      fstatat, unlinkat, renameat, mkdirat, faccessat, linkat, symlinkat) covers the portability
+      needs; close_range() is replaced by a loop over the known descriptor range.
+    match:
+      kind: symbol
+      names: [statx, openat2, close_range, faccessat2, renameat2]
+    verify:
+      absent: [statx, openat2, close_range, faccessat2, renameat2]
+      present: [stat, openat, fstatat, unlinkat, renameat, faccessat]
+    replacement:
+      summary: Use stat()/fstat() and the documented *at() family.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/o/openat.html
+      snippet: |
+        struct stat sb;
+        if (fstatat(dirfd, name, &sb, AT_SYMLINK_NOFOLLOW) == 0) { /* ... */ }
+    tags: [syscalls, filesystem]
+
+  - id: PS036
+    title: "iopl()/ioperm()/outb() x86 port I/O — use mmap_device_io() on QNX 8.0"
+    category: filesystem-io
+    family: portio
+    severity: high
+    effort: 3
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/m/mmap_device_io.html
+    details: >-
+      User-space port I/O (iopl/ioperm/outb/inb and <sys/io.h>) is a Linux/FreeBSD x86 privilege
+      trick. QNX 8.0 requires the thread to have the IO capability (_NTO_TCTL_IO) and then maps the
+      register range with mmap_device_io(), using in8()/out8()/in32()/out32().
+    match:
+      kind: regex
+      patterns:
+        - '^[ \t]*#[ \t]*include[ \t]*[<"]sys/io\.h[>"]'
+        - '(?<![\w$])(?:iopl|ioperm|outb|outw|outl|inb|inw|inl)[ \t]*\('
+    verify:
+      absent: [iopl, ioperm, outb, outl, inb]
+      present: [mmap_device_io, mmap_device_memory]
+    replacement:
+      summary: ThreadCtl(_NTO_TCTL_IO) + mmap_device_io() + in32()/out32().
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/m/mmap_device_io.html
+      snippet: |
+        #include <sys/mman.h>
+        #include <sys/neutrino.h>
+        #include <stdint.h>
+
+        ThreadCtl(_NTO_TCTL_IO, 0);                    /* needs the IO capability */
+        uintptr_t base = mmap_device_io(0x100, 0x3f8); /* 0x100 bytes at port 0x3f8 */
+        out8(base + 5, 0x80);                          /* same register math, no iopl() */
+    tags: [port-io, drivers, x86]
+
+  - id: PS037
+    title: "MAP_HUGETLB / MAP_POPULATE / MAP_LOCKED / MAP_32BIT — verify on QNX 8.0"
+    category: filesystem-io
+    family: mmap-flags
+    severity: low
+    effort: 2
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/m/mmap.html
+    details: >-
+      mmap() is documented, but these flag values are Linux/Linux-kernel specific and the reference
+      page does not enumerate them. MAP_LOCKED has a QNX counterpart (mlock()/mlockall(), which
+      requires the memory-locking privilege); huge pages are managed by QNX's own memory policies.
+      Verify each flag on target before relying on the behaviour.
+    match:
+      kind: symbol
+      names: [MAP_HUGETLB, MAP_POPULATE, MAP_LOCKED, MAP_32BIT, MAP_GROWSDOWN, MAP_HUGE_2MB]
+    verify:
+      present: [mmap, mlock, mlockall]
+    replacement:
+      summary: Use mlock()/mlockall() for locking; drop the huge-page and populate hints.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/m/mmap.html
+      snippet: |
+        void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        mlock(p, size);        /* instead of MAP_LOCKED (needs the memory-locking capability) */
+    tags: [mmap, needs-verification]
+
+  - id: PS038
+    title: "CLOCK_MONOTONIC_RAW / CLOCK_BOOTTIME / CLOCK_TAI — verify the clock id"
+    category: threads-process
+    family: clock-ids
+    severity: low
+    effort: 1
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/c/clock_gettime.html
+    details: >-
+      clock_gettime() is documented and QNX adds CLOCK_SOFTTIME (a QNX-specific clock that keeps
+      running in tickless power-saving modes). The Linux-only ids (MONOTONIC_RAW, BOOTTIME, TAI)
+      are not documented for QNX 8.0; use CLOCK_MONOTONIC for intervals and CLOCK_REALTIME for
+      wall-clock time, or CLOCK_SOFTTIME where a suspend-aware QNX clock is wanted.
+    match:
+      kind: symbol
+      names: [CLOCK_MONOTONIC_RAW, CLOCK_BOOTTIME, CLOCK_TAI, CLOCK_MONOTONIC_COARSE]
+    verify:
+      present: [clock_gettime, clock_nanosleep]
+    replacement:
+      summary: CLOCK_MONOTONIC for intervals, CLOCK_REALTIME for time of day, CLOCK_SOFTTIME (QNX).
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/c/clock_gettime.html
+      snippet: |
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);   /* portable interval clock on QNX 8.0 */
+    tags: [clocks, needs-verification]
+
+  - id: PS039
+    title: "dlopen() RTLD_DEEPBIND / RTLD_NOLOAD — verify flag support"
+    category: build-system
+    family: dl-flags
+    severity: low
+    effort: 1
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/d/dlopen.html
+    details: >-
+      dlopen()/dlsym() are documented on QNX 8.0 (in libc — do not add -ldl), but the Linux
+      extension flags RTLD_DEEPBIND and RTLD_NOLOAD are not enumerated in the reference page.
+      Plugin loaders that depend on symbol-scope tricks should be verified on target.
+    match:
+      kind: symbol
+      names: [RTLD_DEEPBIND, RTLD_NOLOAD, RTLD_GLOBAL]
+    verify:
+      present: [dlopen, dlsym, dlclose, dlerror]
+    replacement:
+      summary: Needs verification; prefer RTLD_LOCAL/RTLD_NOW which are POSIX.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/d/dlopen.html
+      snippet: |
+        void *h = dlopen("libplugin.so", RTLD_NOW | RTLD_LOCAL);
+    tags: [dlopen, plugins, needs-verification]
+
+  - id: PS040
+    title: "htobe64()/be64toh()/le32toh() — QNX has its own endian_* family"
+    category: headers-macros
+    family: endian
+    severity: low
+    effort: 1
+    status: different
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/e/endian_be16.html
+    details: >-
+      glibc's <endian.h>/<byteswap.h> conversion macros (htobe64, be64toh, htole32, le32toh) are not
+      documented for QNX 8.0. QNX instead provides endian_be16/32/64, endian_le16/32/64,
+      endian_swap16/32/64 and endian_ret16/32/64 (see the ENDIAN_* macros in the same header), which
+      take the value as an argument and return the converted value.
+    match:
+      kind: symbol
+      names: [htobe16, htobe32, htobe64, be16toh, be32toh, be64toh, htole16, htole32, htole64,
+              le16toh, le32toh, le64toh]
+    verify:
+      absent: [htobe64, be64toh, le32toh, htole32]
+      present: [ENDIAN_BE64, ENDIAN_LE32, ENDIAN_SWAP64]
+    replacement:
+      summary: Use the ENDIAN_BE64()/ENDIAN_LE32() macros documented by QNX 8.0.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/e/endian_be16.html
+      snippet: |
+        #if defined(__QNX__)
+        #  include <sys/endian.h>              /* ENDIAN_BE64(), ENDIAN_LE32(), ... */
+        #  define hton64(x) ENDIAN_BE64(x)
+        #else
+        #  include <endian.h>
+        #  define hton64(x) htobe64(x)
+        #endif
+    tags: [endian, libc-differences]
+
+  - id: PS041
+    title: "pthread_yield() — sched_yield() is the portable name on QNX 8.0"
+    category: threads-process
+    family: pthread-yield
+    severity: low
+    effort: 1
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sched_yield.html
+    details: >-
+      pthread_yield() is a glibc alias that is not documented for QNX 8.0; sched_yield() is. Note
+      that yielding in a real-time QNX system has different consequences than on a fair-share Linux
+      scheduler: a FIFO thread that yields goes to the end of its priority queue, so measure before
+      sprinkling yields into a hot path.
+    match:
+      kind: symbol
+      names: [pthread_yield]
+    verify:
+      absent: [pthread_yield]
+      present: [sched_yield, SchedYield]
+    replacement:
+      summary: Replace pthread_yield() with sched_yield().
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/sched_yield.html
+      snippet: |
+        sched_yield();     /* portable; consider SchedYield() for a QNX thread */
+    tags: [yield, sched]
+
+  - id: PS042
+    title: "getloadavg()/sysinfo()/malloc_trim() — not documented on QNX 8.0"
+    category: threads-process
+    family: sysinfo
+    severity: low
+    effort: 2
+    status: absent
+    verified_by: lib_ref_inventory
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/schedctl.html
+    details: >-
+      Linux health/metrics helpers (getloadavg(), sysinfo(), malloc_trim(), <sys/sysinfo.h>) have no
+      QNX 8.0 counterpart. QNX exposes scheduler and memory statistics through SchedCtl()
+      (SCHED_GET_LOAD gives per-CPU load) and through the system page; for monitoring, pidin and
+      tracelogger are the native tools. Verify the specific statistic you need on target.
+    match:
+      kind: symbol
+      names: [getloadavg, sysinfo, malloc_trim, mallinfo2]
+    verify:
+      absent: [getloadavg, sysinfo, malloc_trim, mallinfo2]
+      present: [SchedCtl, malloc, malloc_usable_size]
+    replacement:
+      summary: SchedCtl(SCHED_GET_LOAD) for load, malloc_usable_size() for allocation sizes.
+      doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/s/schedctl.html
+      snippet: |
+        #include <sys/sched_ctl.h>
+        struct _sched_info info[16];
+        int n = DIM(info);
+        SchedCtl(SCHED_GET_LOAD, info, sizeof info[0] * n);
+        /* info[i].load is the per-CPU load average, no getloadavg() needed */
+    tags: [sysinfo, metrics, schedctl]
+
+  - id: PS043
+    title: "SOCK_CLOEXEC / MSG_NOSIGNAL / SO_REUSEPORT / dup3 — constants not enumerated"
+    category: headers-macros
+    family: socket-const
+    severity: low
+    effort: 1
+    status: needs_verification
+    verified_by: needs_verification
+    qnx_doc: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.io_sock/topic/socket_api.html
+    details: >-
+      The io-sock Socket API chapter lists the *functions* it provides (accept4(), socket(),
+      …), not the macro constants, so the documentation does not say whether SOCK_CLOEXEC,
+      MSG_NOSIGNAL, SOCK_NONBLOCK or SO_REUSEPORT exist with Linux semantics. dup3() is not in
+      the function list at all. Build and run qnx/probe to settle each one; until then prefer
+      fcntl(FD_CLOEXEC), signal(SIGPIPE, SIG_IGN) and SO_REUSEADDR, which are POSIX and
+      documented.
+    match:
+      kind: symbol
+      names: [MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK, SO_REUSEPORT, dup3]
+    verify:
+      present: [socket, fcntl, signal]
+    replacement:
+      summary: >-
+        Needs verification. Use the documented POSIX equivalents: fcntl(FD_CLOEXEC),
+        signal(SIGPIPE, SIG_IGN), SO_REUSEADDR.
+      snippet: |
+        int c = accept(fd, &sa, &len);
+        if (c >= 0) fcntl(c, F_SETFD, FD_CLOEXEC);   /* replaces SOCK_CLOEXEC   */
+
+        signal(SIGPIPE, SIG_IGN);                     /* replaces MSG_NOSIGNAL   */
+        int on = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    tags: [sockets, constants, needs-verification]

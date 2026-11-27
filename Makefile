@@ -2,23 +2,23 @@
 #
 #   make build        lint + tests + wheel  (the "builds cleanly" gate)
 #   make test         pytest
-#   make lint         ruff
-#   make examples     regenerate examples/ reports from pinned upstream clones
-#   make screenshots  re-render screenshots/ from the HTML report + CLI output
-#   make verify-qnx   build & run the QNX 8.0 probe on a QEMU image (needs SDP 8.0)
+#   make lint         ruff check + format --check
+#   make verify       re-check every rule against the QNX 8.0 documentation (needs network)
+#   make demo         scan examples/linux-agent and write docs/demo/{report.html,report.json,qnx/}
+#   make verify-qnx   cross-build the probe with a real SDP 8.0 (needs qcc; see qnx-verify.sh)
 #
-# Host tool only: there is nothing to cross-compile here. `make verify-qnx`
-# is the target that talks to a real QNX 8.0 toolchain; see scripts/qnx-verify.sh.
+# Host tool only: there is nothing to cross-compile here. The runtime checks live in the
+# generated qnx/probe/, which must be built and run on a QNX 8.0 target.
 
 PY ?= python3
 DIST ?= dist
 
-.PHONY: all build test lint typecheck examples screenshots verify-qnx clean install help
+.PHONY: all build test lint verify verify-qnx demo clean install help wheel
 
 all: build
 
 help:
-	@sed -n '2,12p' Makefile
+	@sed -n "2,11p" Makefile
 
 build: lint test wheel
 	@echo "build: OK"
@@ -37,14 +37,19 @@ wheel:
 install:
 	$(PY) -m pip install -e . -q --break-system-packages || $(PY) -m pip install -e . -q
 
-examples:
-	$(PY) scripts/build_examples.py --all
-
-screenshots:
-	$(PY) scripts/render_screenshots.py
+verify:
+	$(PY) scripts/verify_rules.py
 
 verify-qnx:
 	bash scripts/qnx-verify.sh
+
+demo: install
+	@mkdir -p docs/demo
+	-portscout scan examples/linux-agent --format html -o docs/demo/report.html
+	-portscout scan examples/linux-agent --format json -o docs/demo/report.json
+	-portscout scan examples/linux-agent --format sarif -o docs/demo/report.sarif
+	-portscout generate examples/linux-agent --with-probe --force >/dev/null
+	@echo "demo: docs/demo/report.html + examples/linux-agent/qnx/"
 
 clean:
 	rm -rf $(DIST) build *.egg-info src/*.egg-info .pytest_cache .ruff_cache out
