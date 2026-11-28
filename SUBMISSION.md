@@ -103,7 +103,7 @@ Python 3.11 · PyYAML · QNX SDP 8.0 (qcc, ionotify, pulses, ThreadCtl, mmap_dev
 Repo:      https://github.com/afei8732-hub/qnx-portscout
 Tutorial:  https://github.com/afei8732-hub/qnx-portscout/blob/main/TUTORIAL.md
 Rules:     https://github.com/afei8732-hub/qnx-portscout/blob/main/RULES_NOTES.md
-Video:     VIDEO_URL_HERE
+Video:     https://youtu.be/Gi8M8GMvunY
 ```
 
 ## Built with / acknowledgements
